@@ -1,0 +1,7 @@
+[workspace]
+resolver = "3"
+members = ["experiments/*"]
+
+[workspace.dependencies]
+image = "0.25.10"
+wgpu = "31.0.1"
