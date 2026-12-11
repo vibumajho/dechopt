@@ -17,6 +17,7 @@ pub mod parts_codec;
 pub mod predictive;
 pub mod raw;
 pub mod rowdict;
+pub mod trained;
 
 use std::fmt;
 
@@ -205,10 +206,11 @@ pub mod ids {
     pub const HUF7_SHARED: u8 = 19;
     pub const HUF7_BAND: u8 = 20;
     pub const HUF7_BAND_TRANSPOSE: u8 = 21;
-    /// First id available to further extensions; 8..=11 belong to the
-    /// predictive adapters, 12..=16 to the parts adapters, 17..=20 to the
-    /// 7-bit-body Huffman variants, and 21 to its transpose experiment.
-    pub const EXTENSION_BASE: u8 = 22;
+    pub const TRAINED: u8 = 22;
+    /// First id available to further extensions; 8..=11 predictive,
+    /// 12..=16 parts, 17..=20 7-bit-body Huffman, 21 its transpose
+    /// experiment, 22 the trained-atlas codec.
+    pub const EXTENSION_BASE: u8 = 23;
 }
 
 /// The registry: every representation this experiment compares, in id order.
@@ -233,5 +235,7 @@ pub fn all_formats() -> Vec<Box<dyn GlyphFormat>> {
     all.push(Box::new(huffman::Huf7Shared64));
     all.push(Box::new(huffman::Huf7Band64));
     all.push(Box::new(huffman::Huf7Band64Transpose));
+    // Trained-atlas codec, after the transpose experiment in id order.
+    all.extend(trained::formats());
     all
 }

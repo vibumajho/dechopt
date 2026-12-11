@@ -25,6 +25,9 @@ mod index;
 mod jis;
 mod parts;
 mod range;
+mod train;
+#[cfg(feature = "gpu-training")]
+mod train_gpu;
 
 use std::hint::black_box;
 use std::path::{Path, PathBuf};

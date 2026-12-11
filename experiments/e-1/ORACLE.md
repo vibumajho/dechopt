@@ -117,9 +117,9 @@ small arbitrary sub-crops of already stored donors, not from cross-boundary
 mixtures. The feasible raw-bit signal is only a few percent and would shrink
 when composed with the existing entropy-coded residual representation.
 
-The current MPT3 encoder therefore does **not** add emergent-window encoding.
-If this direction is revisited before the trained-atlas stage, the smallest
-useful experiment is arbitrary sub-rectangle views into already shipped donor
-glyphs, without atlas packing or compatibility machinery. The trained
-next-stage proposal remains a separate decision and must beat the actual
-serialized baseline rather than these proxy scores.
+The deterministic MPT3 discovery pipeline therefore was not changed to use
+emergent windows. The later trained-atlas stage did implement supplied atlases
+with arbitrary windows and evaluated them through exact parallel search; its
+implementation and measured floor outcome are documented in
+[`TRAINING.md`](TRAINING.md). Any future work must beat the actual serialized
+baseline rather than these proxy scores.

@@ -172,18 +172,21 @@ impl GlyphFormat for PartsGlyphFormat {
                 "parts glyph count does not match index",
             ));
         }
-        Ok(Box::new(PartsSource {
-            font: parts_font,
-            index,
-        }))
+        Ok(Box::new(PartsSource::new(parts_font, index)))
     }
 }
 
 /// Owns the decoded (still bit-packed in memory) parts font and borrows the
-/// shared Unicode index.
-struct PartsSource<'a> {
+/// shared Unicode index. Shared by the parts and trained wrappers.
+pub(crate) struct PartsSource<'a> {
     font: PartsFont,
     index: &'a UnicodeIndex,
+}
+
+impl<'a> PartsSource<'a> {
+    pub(crate) fn new(font: PartsFont, index: &'a UnicodeIndex) -> Self {
+        PartsSource { font, index }
+    }
 }
 
 impl<'a> GlyphSource for PartsSource<'a> {

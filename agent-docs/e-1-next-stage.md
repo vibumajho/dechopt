@@ -1,8 +1,10 @@
 # e-1 next stage: trained emergent-window atlases
 
-Status: **proposed and deliberately deferred to the next stage**. This page
-records the idea; it does not claim an implementation or a measured improvement.
-Current format results and measurements live in
+Status: **implemented and evaluated**. This page retains the original design
+proposal. The parallel trainer, optional GPU scorer, verification, and measured
+floor outcome are documented in
+[`experiments/e-1/TRAINING.md`](../experiments/e-1/TRAINING.md). Current format
+results and benchmarks live in
 [`experiments/e-1/RESULTS.md`](../experiments/e-1/RESULTS.md).
 
 ## Core idea

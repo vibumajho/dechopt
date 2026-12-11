@@ -6,3 +6,10 @@ edition = "2024"
 [dependencies]
 encoding_rs = "0.8.35"
 image.workspace = true
+wgpu = { workspace = true, optional = true }
+
+[features]
+# Optional GPU path for parallel atlas-population window scoring.
+# Default builds and tests stay CPU-only and lean.
+default = []
+gpu-training = ["dep:wgpu"]

@@ -2,11 +2,11 @@
 
 ## Outcome
 
-The experiment implements and compares **22 deterministic representations** of
+The experiment implements and compares **23 deterministic representations** of
 `misaki_mincho.png`, including an uncompressed baseline, exact deduplication,
 row dictionaries, packed 7×7 bodies, canonical Huffman coding, predictive
-binary arithmetic coding, and heuristic parts with transform-aware references
-and an overlapping-atlas option.
+binary arithmetic coding, heuristic parts with transform-aware references, and
+a parallel-trained shared-atlas variant.
 
 Recommended formats:
 
@@ -15,13 +15,13 @@ Recommended formats:
   baseline. It uses three Huffman models for rows 0–1, rows 2–5, and row 6;
   64-glyph seek blocks; and exact outer-ring exceptions.
 - **Fastest compressed lookup: `packed7`** — **46,151 B including the index**,
-  with 20.9 ns/glyph direct decode in the final host run. Each 7×7 body is 49
+  with 21.3 ns/glyph direct decode in the final host run. Each 7×7 body is 49
   bits at the directly computable offset `rank × 49`; only 31 glyphs need an
   outer-ring exception.
 - **Intermediate size/latency: `huf7-row16`** — **44,575 B including the
-  index**, 789.0 ns/glyph direct decode and at most 15 preceding glyph decodes
+  index**, 469.7 ns/glyph direct decode and at most 15 preceding glyph decodes
   per lookup.
-- **Uncompressed baseline: `raw`** — 59,059 B including the index and 1.7
+- **Uncompressed baseline: `raw`** — 59,059 B including the index and 1.5
   ns/glyph direct decode.
 
 Every representation keeps glyph data compressed or packed in memory and can
@@ -57,28 +57,29 @@ All timings are nanoseconds except the encoding column.
 
 | ID | Format | Blob B | Total B | Encode ms | Decode ns/g | Lookup ns/g |
 |---:|---|---:|---:|---:|---:|---:|
-| 0 | raw | 55,642 | 59,059 | 0.11 | 1.7 | 11.6 |
-| 1 | dedup | 69,222 | 72,639 | 0.38 | 1.8 | 11.6 |
-| 2 | huf-row8 | 43,682 | 47,099 | 1.45 | 459.6 | 410.1 |
-| 3 | huf-prevrow32 | 52,762 | 56,179 | 2.03 | 1,331.3 | 1,345.9 |
-| 4 | rowdict6 | 59,256 | 62,673 | 0.46 | 50.5 | 59.8 |
-| 5 | packed7 | 42,734 | 46,151 | 0.23 | **20.9** | **40.1** |
-| 6 | huf-row16 | 41,942 | 45,359 | 1.12 | 769.6 | 715.1 |
-| 7 | huf-row64 | 40,638 | 44,055 | 0.82 | 2,562.1 | 2,623.3 |
-| 8 | position-b64-p12-a2 | 41,534 | 44,951 | 4.40 | 7,659.9 | 11,325.0 |
-| 9 | edge-b32-p10-a4 | 41,283 | 44,700 | 4.43 | 4,305.4 | 6,970.5 |
-| 10 | neighborhood-b64-p12-a2 | 40,543 | 43,960 | 4.75 | 8,070.9 | 14,885.4 |
-| 11 | wide-b128-p14-a8 | 40,842 | 44,259 | 4.84 | 15,489.6 | 29,111.9 |
-| 12 | parts-small | 39,800 | 43,217 | 522.57 | 1,441.1 | 1,466.5 |
-| 13 | parts-wide | 39,779 | 43,196 | 1,993.57 | 1,435.0 | 1,449.8 |
-| 14 | parts-atlas | 39,779 | 43,196 | 2,003.54 | 1,429.6 | 1,462.4 |
-| 15 | parts-atlas-max | 39,800 | 43,217 | 3,979.11 | 1,448.6 | 1,474.5 |
-| 16 | parts-minimal | 39,799 | 43,216 | 539.03 | 1,434.7 | 1,445.2 |
-| 17 | huf7-row16 | 41,158 | 44,575 | 0.62 | 789.0 | 715.9 |
-| 18 | huf7-row64 | 39,854 | 43,271 | 0.59 | 2,714.1 | 2,599.4 |
-| 19 | huf7-shared64 | 39,436 | 42,853 | 0.54 | 2,708.6 | 2,649.9 |
-| 20 | **huf7-band64** | **39,369** | **42,786** | 0.56 | 2,768.9 | 2,712.0 |
-| 21 | huf7-band64-transpose | 40,066 | 43,483 | 0.60 | 2,941.5 | 2,834.1 |
+| 0 | raw | 55,642 | 59,059 | 0.07 | 1.5 | 11.6 |
+| 1 | dedup | 69,222 | 72,639 | 0.17 | 1.8 | 11.9 |
+| 2 | huf-row8 | 43,682 | 47,099 | 0.73 | 297.2 | 272.8 |
+| 3 | huf-prevrow32 | 52,762 | 56,179 | 1.67 | 887.6 | 1,000.2 |
+| 4 | rowdict6 | 59,256 | 62,673 | 0.48 | 51.2 | 61.2 |
+| 5 | packed7 | 42,734 | 46,151 | 0.24 | **21.3** | **42.0** |
+| 6 | huf-row16 | 41,942 | 45,359 | 0.68 | 469.8 | 475.8 |
+| 7 | huf-row64 | 40,638 | 44,055 | 0.62 | 1,463.0 | 1,643.3 |
+| 8 | position-b64-p12-a2 | 41,534 | 44,951 | 4.39 | 7,967.0 | 12,443.8 |
+| 9 | edge-b32-p10-a4 | 41,283 | 44,700 | 4.66 | 4,508.1 | 7,507.5 |
+| 10 | neighborhood-b64-p12-a2 | 40,543 | 43,960 | 4.68 | 8,426.3 | 16,515.1 |
+| 11 | wide-b128-p14-a8 | 40,842 | 44,259 | 4.85 | 16,180.4 | 32,168.0 |
+| 12 | parts-small | 39,800 | 43,217 | 416.73 | 1,382.5 | 1,420.9 |
+| 13 | parts-wide | 39,779 | 43,196 | 1,995.13 | 1,387.2 | 1,428.4 |
+| 14 | parts-atlas | 39,779 | 43,196 | 1,965.57 | 1,385.8 | 1,415.7 |
+| 15 | parts-atlas-max | 39,800 | 43,217 | 4,847.26 | 1,385.3 | 1,426.3 |
+| 16 | parts-minimal | 39,799 | 43,216 | 610.63 | 1,381.0 | 1,419.4 |
+| 17 | huf7-row16 | 41,158 | 44,575 | 0.67 | 469.7 | 467.7 |
+| 18 | huf7-row64 | 39,854 | 43,271 | 0.69 | 1,439.7 | 1,594.4 |
+| 19 | huf7-shared64 | 39,436 | 42,853 | 0.58 | 1,456.5 | 1,616.1 |
+| 20 | **huf7-band64** | **39,369** | **42,786** | 0.69 | 1,471.4 | 1,600.3 |
+| 21 | huf7-band64-transpose | 40,066 | 43,483 | 0.73 | 1,620.7 | 1,780.9 |
+| 22 | trained-parts | 39,779 | 43,196 | 5,485.82 | 1,386.9 | 1,498.1 |
 
 These are comparative host timings, not measurements on the 240 MHz embedded
 target. No embedded timing is inferred by scaling these numbers.
@@ -119,7 +120,7 @@ modeling is therefore retained as a negative variant, not a recommendation.
 
 The arithmetic formats are real static-context binary arithmetic coders, with
 position, edge, four-neighbor, and wider causal 2D models. The best,
-`neighborhood-b64-p12-a2`, is 1,174 B larger than `huf7-band64` and about 2.9×
+`neighborhood-b64-p12-a2`, is 1,174 B larger than `huf7-band64` and about 5.7×
 slower to decode in the final run. None of the arithmetic variants offers a
 compelling size/speed trade-off here, but they remain useful controlled
 experiments.
@@ -155,14 +156,14 @@ reusable patches; transformed whole-glyph references alone do not close the gap.
 A separate bounded oracle tested the broader interpretation of the atlas as a
 shared canvas in which any arbitrary or cross-cutting window may become a part.
 It found genuine candidate richness but weak economics under explicit simplified
-cost models, so emergent-window encoding was not added. The methodology,
-validation, proxy results, and caveats are recorded in [`ORACLE.md`](ORACLE.md).
+cost models, so the deterministic discovery pipeline was not changed to use them.
+The methodology, validation, proxy results, and caveats are recorded in
+[`ORACLE.md`](ORACLE.md).
 
-The trained/emergent-atlas idea is deliberately saved for a later stage in
-[`agent-docs/e-1-next-stage.md`](../../agent-docs/e-1-next-stage.md). GPU/wgpu
-population search is a first-class option for that larger search space, with
-integer scoring, deterministic reductions, and CPU verification. No GPU was
-needed for the small bounded oracle or the current deterministic encoders.
+The trained-atlas stage subsequently implemented supplied atlases with arbitrary
+windows, a parallel generational island search, and an optional wgpu scorer. Its
+architecture, corrected search measurements, GPU finalist experiment, and strict
+floor outcome are documented in [`TRAINING.md`](TRAINING.md).
 
 ## Verification and reproduction
 
@@ -170,6 +171,7 @@ Run from the repository root:
 
 ```sh
 cargo test -p e-1
+cargo test --release -p e-1 --features gpu-training
 cargo run --release -p e-1 -- --verify-only
 cargo run --release -p e-1
 ```
@@ -186,14 +188,17 @@ byte-identical artifacts.
 
 Final checks:
 
-- **180 tests pass** in debug and release configurations.
-- Test execution measured about 3.38 s in debug and 0.37 s in release after the
-  shared build, below the 20 s per-scenario ceiling.
-- All 22 formats pass exact full-font roundtrip and determinism gates.
+- **232 tests pass in debug**, **234 in release**, and **248 with the optional
+  GPU feature**, with 5, 5, and 7 ignored measurement probes respectively.
+- Parallel verification with seven workers per suite measured 11.12 s in debug,
+  17.85 s in release, and 17.77 s with the GPU feature, all below the 20 s
+  per-scenario ceiling.
+- All 23 formats pass exact full-font roundtrip and determinism gates.
 - `cargo fmt --check` and `git diff --check` pass; builds emit no warnings.
 - No `unsafe` code is used.
 
 The canonical layout documentation lives beside each encoder/decoder:
 `src/index.rs`, `src/formats/packed7.rs`, `src/formats/huffman.rs`,
 `src/range.rs`, and `src/parts.rs`. `src/main.rs` owns artifact production and
-the common benchmark procedure.
+the common benchmark procedure. The trained search and optional GPU scorer are
+documented in `src/train.rs`, `src/train_gpu.rs`, and [`TRAINING.md`](TRAINING.md).

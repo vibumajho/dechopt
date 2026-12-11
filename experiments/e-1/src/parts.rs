@@ -71,6 +71,22 @@
 //! the structural baseline no matter how unprofitable the dictionary turns
 //! out for the input.
 //!
+//! # Trained atlases
+//!
+//! [`PartsFont::encode_with_atlas`] takes a [`TrainedAtlas`] — an explicit
+//! bitmap the trainer chose (up to 64x64, row bit `x` == column `x`) — and
+//! discovers its dictionary from the atlas instead of from the glyphs:
+//! every axis-aligned window inside the configured size range is a patch
+//! candidate, including windows that were never declared as standalone
+//! patches and windows crossing or overlapping donor content. A patch then
+//! costs only its atlas-window descriptor (metadata); the bitmap payload is
+//! shipped exactly once. Windows matched through the D4 machinery ride the
+//! usual alias entries. Selection between parts / residual / raw7 / raw8 /
+//! dup / tref records stays exact-serialized-gain driven, and the same raw
+//! floor applies: if the trained representation fails to amortize the atlas
+//! payload, the dictionary-free font is returned rather than a forced
+//! atlas.
+//!
 //! # Storage variants
 //!
 //! * Patch payloads are either stored separately (one record per patch) or
@@ -96,10 +112,20 @@
 //! flags u8                          bit0 atom-huffman, bit1 shared atlas,
 //!                                   bit2 body-huffman, bit3 mode-huffman
 //! glyph_count        varint
+//! [flags bit1]       atlas width varint, atlas height varint, then
+//!                    ceil(width/8) * height payload bytes (MSB-first rows)
 //! patch entries      varint count; then per entry in order:
-//!                      primary: wh byte ((w-1)<<4 | h-1) + h row bytes
-//!                      alias:   0x80|t byte (t = 1..7 D4 transform of the
-//!                               base orientation) + base index varint
+//!                      with the shared atlas (flags bit1):
+//!                        primary: ax varint, ay varint, wh byte
+//!                                 ((w-1)<<4 | h-1) — a window into the
+//!                                 atlas bitmap; its rows are read from the
+//!                                 atlas at parse time
+//!                        alias:   0x80|t byte (t = 1..7 D4 transform of
+//!                                 the base window content) + base index
+//!                                 varint
+//!                      without the atlas:
+//!                        primary: wh byte ((w-1)<<4 | h-1) + h row bytes
+//!                        alias:   0x80|t byte + base index varint
 //! atom_count         varint
 //! atoms              atom_count * (patch_id varint, (x<<4|y) byte)
 //! [atom-huffman]     ceil((atom_count+1)/2) bytes, 4 bits per code length
@@ -305,6 +331,154 @@ pub fn candidate_configs() -> Vec<PartsConfig> {
 }
 
 // ---------------------------------------------------------------------------
+// Trained atlas input
+// ---------------------------------------------------------------------------
+
+/// A trainer-supplied patch atlas: an explicit bitmap (at most 64x64) whose
+/// windows the encoder may use as patch dictionary entries.
+///
+/// Row bit convention differs from glyphs on purpose: **row bit `x` is
+/// `1 << x`** (column 0 = least significant bit). Glyph rows keep their
+/// existing MSB-left convention; conversion happens inside the encoder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrainedAtlas {
+    width: u8,
+    height: u8,
+    rows: Vec<u64>,
+}
+
+impl TrainedAtlas {
+    /// A zeroed atlas with the given dimensions (each 1..=64).
+    pub fn new(width: u8, height: u8) -> Result<Self, String> {
+        if width == 0 || width > 64 {
+            return Err(format!("atlas width {width} out of range 1..=64"));
+        }
+        if height == 0 || height > 64 {
+            return Err(format!("atlas height {height} out of range 1..=64"));
+        }
+        Ok(TrainedAtlas {
+            width,
+            height,
+            rows: vec![0u64; height as usize],
+        })
+    }
+
+    /// An atlas from explicit rows (bit `x` of each row = column `x`).
+    /// Rejects widths outside 1..=64, row counts outside 1..=64, and any
+    /// row bit at or beyond `width`.
+    pub fn from_rows(width: u8, rows: Vec<u64>) -> Result<Self, String> {
+        if width == 0 || width > 64 {
+            return Err(format!("atlas width {width} out of range 1..=64"));
+        }
+        if rows.is_empty() || rows.len() > 64 {
+            return Err(format!("atlas height {} out of range 1..=64", rows.len()));
+        }
+        let mask = if width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        for (y, &r) in rows.iter().enumerate() {
+            if r & !mask != 0 {
+                return Err(format!("atlas row {y} has bits beyond atlas width {width}"));
+            }
+        }
+        Ok(TrainedAtlas {
+            width,
+            height: rows.len() as u8,
+            rows,
+        })
+    }
+
+    /// Atlas width in pixels (1..=64).
+    pub fn width(&self) -> u8 {
+        self.width
+    }
+
+    /// Atlas height in pixels (1..=64).
+    pub fn height(&self) -> u8 {
+        self.height
+    }
+
+    /// The raw rows (bit `x` = column `x`).
+    pub fn rows(&self) -> &[u64] {
+        &self.rows
+    }
+
+    /// Pixel at column `x`, row `y`. Out-of-range coordinates read false.
+    pub fn pixel(&self, x: u8, y: u8) -> bool {
+        if x >= self.width || y >= self.height {
+            return false;
+        }
+        (self.rows[y as usize] >> x) & 1 == 1
+    }
+
+    /// Sets the pixel at column `x`, row `y`. Errors on out-of-range
+    /// coordinates.
+    pub fn set_pixel(&mut self, x: u8, y: u8, value: bool) -> Result<(), String> {
+        if x >= self.width {
+            return Err(format!("atlas x {x} out of range {}", self.width));
+        }
+        if y >= self.height {
+            return Err(format!("atlas y {y} out of range {}", self.height));
+        }
+        let bit = 1u64 << x;
+        if value {
+            self.rows[y as usize] |= bit;
+        } else {
+            self.rows[y as usize] &= !bit;
+        }
+        Ok(())
+    }
+
+    /// Extracts the `w` x `h` window at (ax, ay) as MSB-left row bytes
+    /// masked to `w` (the patch/glyph row convention).
+    fn window_rows(&self, ax: u8, ay: u8, w: u8, h: u8) -> Vec<u8> {
+        debug_assert!(w >= 1 && h >= 1);
+        debug_assert!(ax + w <= self.width && ay + h <= self.height);
+        let mut out = Vec::with_capacity(h as usize);
+        for j in 0..h as usize {
+            let shifted = self.rows[ay as usize + j] >> ax;
+            let mut byte = 0u8;
+            for k in 0..w as usize {
+                if (shifted >> k) & 1 == 1 {
+                    byte |= 1 << (7 - k);
+                }
+            }
+            out.push(byte);
+        }
+        out
+    }
+}
+
+/// Deterministic Fx-style byte mixer for the trained-atlas hot maps. No
+/// randomness: identical keys hash identically in every process, and every
+/// order-sensitive decision still flows through BTreeMaps or explicit
+/// sorts, so serialization stays byte-deterministic.
+#[derive(Default)]
+struct FastBuild;
+
+impl std::hash::BuildHasher for FastBuild {
+    type Hasher = FastHasher;
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x517C_C1B7_2722_0A94);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Limits
 // ---------------------------------------------------------------------------
 
@@ -386,6 +560,13 @@ pub struct FontStats {
     pub body_bits: usize,
     /// exception stream length in bits
     pub exc_bits: usize,
+    /// primary patches backed by a shared-atlas window descriptor
+    /// (trained-atlas or packed atlas; 0 without a shared atlas)
+    pub atlas_windows: usize,
+    /// part placements referencing an atlas-window primary patch
+    pub atlas_primary_uses: usize,
+    /// part placements referencing an alias (D4-transformed atlas window)
+    pub atlas_alias_uses: usize,
 }
 
 /// A dictionary patch entry: either a **primary** (owns its rows) or an
@@ -464,6 +645,7 @@ impl PartsFont {
     /// Benchmark statistics: dictionary sizes, per-mode glyph counts and
     /// stream bit lengths (a full size breakdown).
     pub fn stats(&self) -> FontStats {
+        let has_atlas = self.atlas.is_some();
         let mut s = FontStats {
             patches: self.patches.iter().filter(|p| p.alias_of.is_none()).count(),
             patch_aliases: self.patches.iter().filter(|p| p.alias_of.is_some()).count(),
@@ -472,10 +654,15 @@ impl PartsFont {
             mode_bits: self.mode_bits,
             body_bits: self.body_bits,
             exc_bits: self.exc_bits,
+            atlas_windows: if has_atlas {
+                self.patches.iter().filter(|p| p.alias_of.is_none()).count()
+            } else {
+                0
+            },
             ..FontStats::default()
         };
         for i in 0..self.glyph_count as usize {
-            if let Some((m, _)) = self.walk_to(i) {
+            if let Some((m, cur)) = self.walk_to(i) {
                 match m {
                     MODE_RAW7 => s.raw7 += 1,
                     MODE_RAW8 => s.raw8 += 1,
@@ -483,6 +670,18 @@ impl PartsFont {
                     MODE_DUP => s.dup += 1,
                     MODE_TREF => s.trefs += 1,
                     _ => {}
+                }
+                if has_atlas && m == MODE_PARTS {
+                    let mut r = BitReader::new(&self.bytes, cur.exc, self.bytes.len() * 8);
+                    if let Some((placements, _)) = self.parse_parts_record(&mut r) {
+                        for (pid, _, _) in placements {
+                            match self.patches.get(pid) {
+                                Some(p) if p.alias_of.is_some() => s.atlas_alias_uses += 1,
+                                Some(_) => s.atlas_primary_uses += 1,
+                                None => {}
+                            }
+                        }
+                    }
                 }
                 if m != MODE_RAW7 {
                     s.exceptions += 1;
@@ -934,6 +1133,44 @@ fn canonical_patch(mut w: u8, mut rows: Vec<u8>) -> (u8, Vec<u8>) {
     (w, rows)
 }
 
+/// The tight bounding box of window content: identical trims to
+/// [`canonical_patch`] (mask to width, pop trailing empty rows, shift away
+/// leading empty columns, drop trailing empty columns) but also returns the
+/// column shift, so the caller knows WHERE inside its source rectangle the
+/// tight content sits. For an atlas window at (ax, ay) the tight rectangle
+/// is (ax + shift, ay, cw, ch) and its pixels equal `rows` exactly.
+fn tight_window(w: u8, rows: &[u8]) -> (u8, Vec<u8>, u8) {
+    let mut rows: Vec<u8> = rows.to_vec();
+    let m = width_mask(w);
+    for r in rows.iter_mut() {
+        *r &= m;
+    }
+    while let Some(&last) = rows.last() {
+        if last == 0 {
+            rows.pop();
+        } else {
+            break;
+        }
+    }
+    let mut shift = 0u8;
+    let mut cw = w;
+    while !rows.is_empty() && cw > 1 && rows.iter().all(|r| r & 0x80 == 0) {
+        for r in rows.iter_mut() {
+            *r <<= 1;
+        }
+        shift += 1;
+        cw -= 1;
+    }
+    while !rows.is_empty() && cw > 1 && rows.iter().all(|r| r & (1 << (8 - cw)) == 0) {
+        cw -= 1;
+    }
+    let m = width_mask(cw);
+    for r in rows.iter_mut() {
+        *r &= m;
+    }
+    (cw, rows, shift)
+}
+
 /// Stamps patch rows at glyph placement (x, y) into a u64 canvas
 /// (row r occupies bits [8r, 8r+8)). Patch column k maps to glyph column
 /// x+k; shifting right by x moves patch bit (7-k) to bit (7-k-x), so
@@ -1117,7 +1354,7 @@ fn key_pop(key: u128) -> i64 {
     pop
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct CandInfo {
     patch_index: u16,
     x: u8,
@@ -1125,6 +1362,393 @@ struct CandInfo {
     /// atom id (0-based), or escape symbol id (atom_count + i)
     id: u16,
     is_escape: bool,
+}
+
+/// Phase-1 dictionary discovery output, shared by the glyph-driven encoder
+/// ([`PartsFont::encode`]) and the trained-atlas encoder
+/// ([`PartsFont::encode_with_atlas`]).
+///
+/// `class_data[ck]` is the orientation-0 content of class `ck`: the
+/// canonical D4 form for glyph-driven discovery, or the tight content of
+/// the first matching atlas window for trained discovery. Every recorded
+/// atom orientation is the transform id from that content to the observed
+/// window content, which is exactly the alias transform the parser
+/// reconstructs from the primary's rows.
+struct Discovery {
+    class_counts: std::collections::BTreeMap<u128, u32>,
+    atom_counts: std::collections::BTreeMap<(u128, u8, u32, u32), u32>,
+    class_data: std::collections::BTreeMap<u128, (u8, u8, Vec<u8>)>,
+    /// trained mode only: atlas rectangle (ax, ay) backing each class's
+    /// orientation-0 content; empty for glyph-driven discovery
+    class_rect: std::collections::BTreeMap<u128, (u16, u16)>,
+    /// minimum placed-atom admission count (2 glyph-driven — count-1
+    /// standalone patches are uneconomical there; 1 trained — the trainer
+    /// supplied the window on purpose and mode selection prices it)
+    admit_min: u32,
+}
+
+/// Phase 1 of the glyph-driven encoder: count D4-canonical patch classes
+/// and placed atoms over windows extracted from the glyphs themselves.
+///
+/// Every extracted window is canonicalized over the 8 D4 transforms of
+/// its content: the class key is the lexicographically smallest
+/// transformed (w, h, rows), so mirrored and rotated radicals share
+/// one dictionary identity and their occurrence counts merge. Keys are
+/// exact 128-bit packings (no hashing, no collisions, deterministic).
+fn discover_glyph_driven(glyphs: &[[u8; 8]], config: &PartsConfig) -> Discovery {
+    let mut d = Discovery {
+        class_counts: std::collections::BTreeMap::new(),
+        atom_counts: std::collections::BTreeMap::new(),
+        class_data: std::collections::BTreeMap::new(),
+        class_rect: std::collections::BTreeMap::new(),
+        admit_min: 2,
+    };
+    let mut canon_memo: std::collections::BTreeMap<u128, (u128, u8)> =
+        std::collections::BTreeMap::new();
+    if config.dictionary_capacity > 0 && !glyphs.is_empty() {
+        let mut seen_class: std::collections::BTreeSet<u128> = std::collections::BTreeSet::new();
+        let mut seen_atom: std::collections::BTreeSet<(u128, u8, u32, u32)> =
+            std::collections::BTreeSet::new();
+        let mut rows_buf = [0u8; 8];
+        for g in glyphs {
+            seen_class.clear();
+            seen_atom.clear();
+            if total_pop(g) == 0 {
+                continue;
+            }
+            for w in config.min_patch_size..=config.max_patch_size {
+                for h in config.min_patch_size..=config.max_patch_size {
+                    for x in 0..=(8 - w) {
+                        for y in 0..=(8 - h) {
+                            for j in 0..h {
+                                rows_buf[j as usize] =
+                                    extract_row(g[y as usize + j as usize], x, w);
+                            }
+                            let (cw, hgt) = canonical_patch(w, rows_buf[..h as usize].to_vec());
+                            if hgt.is_empty() {
+                                continue;
+                            }
+                            let ch = hgt.len() as u8;
+                            if x + cw > 8 || y + ch > 8 {
+                                continue;
+                            }
+                            let window_key = content_key(cw, ch, &hgt);
+                            let (class_key, s) = match canon_memo.get(&window_key) {
+                                Some(&(k, s)) => (k, s),
+                                None => {
+                                    // canonical = lexicographically smallest
+                                    // D4 transform of the window content
+                                    let mut best_k = window_key;
+                                    for t in 1u8..8 {
+                                        let (tw, th, trows) = transform_content(t, cw, ch, &hgt);
+                                        let tk = content_key(tw, th, &trows);
+                                        if tk < best_k {
+                                            best_k = tk;
+                                        }
+                                    }
+                                    // orientation s: transform(canonical, s) == window
+                                    let (kw, kh, krows) = unpack_content_key(best_k);
+                                    let mut s = 8u8;
+                                    for st in 0u8..8 {
+                                        let (sw, sh, srows) = transform_content(st, kw, kh, &krows);
+                                        if sw == cw && sh == ch && srows == hgt {
+                                            s = st;
+                                            break;
+                                        }
+                                    }
+                                    d.class_data.insert(best_k, (kw, kh, krows.clone()));
+                                    canon_memo.insert(window_key, (best_k, s));
+                                    (best_k, s)
+                                }
+                            };
+                            if seen_class.insert(class_key) {
+                                d.class_counts.entry(class_key).or_insert(0);
+                                *d.class_counts.get_mut(&class_key).unwrap() += 1;
+                            }
+                            let akey = (class_key, s, x as u32, y as u32);
+                            if seen_atom.insert(akey) {
+                                *d.atom_counts.entry(akey).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    d
+}
+
+/// Classifies one window content for the trained-atlas discovery and
+/// caches the verdict under its exact content key (`memo_key`).
+///
+/// Returns `Some((class key, orientation))` when the content is exactly a
+/// D4 transform of the class's orientation-0 (tight) rows — i.e. some
+/// atlas-window patch can stamp it pixel-exactly. Margin-padded contents
+/// whose tight bounding box is smaller than the window are rejected: their
+/// pixels are covered by the tight window at its own placement.
+///
+/// Only atlas windows (`from_atlas == true`, carrying their rectangle) may
+/// open a new class; glyph windows can only join classes the atlas
+/// already offered.
+#[allow(clippy::too_many_arguments)]
+fn classify_trained_window(
+    memo: &mut std::collections::HashMap<u128, Option<(u128, u8)>, FastBuild>,
+    canon_of: &mut std::collections::HashMap<u128, u128, FastBuild>,
+    class_by_canon: &mut std::collections::BTreeMap<u128, u128>,
+    disc: &mut Discovery,
+    memo_key: u128,
+    w: u8,
+    h: u8,
+    rows: &[u8],
+    from_atlas: bool,
+    ax: u8,
+    ay: u8,
+) -> Option<(u128, u8)> {
+    let (cw, crows, shift) = tight_window(w, rows);
+    if crows.is_empty() {
+        memo.insert(memo_key, None);
+        return None;
+    }
+    let ch = crows.len() as u8;
+    let tight_key = content_key(cw, ch, &crows);
+    let canon_k = match canon_of.get(&tight_key) {
+        Some(&k) => k,
+        None => {
+            // canonical = lexicographically smallest D4 transform of the
+            // tight content (same rule as the glyph-driven discovery)
+            let mut best_k = tight_key;
+            for t in 1u8..8 {
+                let (tw, th, trows) = transform_content(t, cw, ch, &crows);
+                let tk = content_key(tw, th, &trows);
+                if tk < best_k {
+                    best_k = tk;
+                }
+            }
+            canon_of.insert(tight_key, best_k);
+            best_k
+        }
+    };
+    let class_key = match class_by_canon.get(&canon_k) {
+        Some(&k) => k,
+        None => {
+            if !from_atlas {
+                memo.insert(memo_key, None);
+                return None;
+            }
+            // first atlas window of a new class: its tight rectangle holds
+            // exactly the class's orientation-0 content
+            class_by_canon.insert(canon_k, tight_key);
+            disc.class_data.insert(tight_key, (cw, ch, crows.clone()));
+            disc.class_rect
+                .insert(tight_key, ((ax + shift) as u16, ay as u16));
+            tight_key
+        }
+    };
+    let (can_w, can_h, can_rows) = match disc.class_data.get(&class_key) {
+        Some(&(w2, h2, ref r2)) => (w2, h2, r2.clone()),
+        None => {
+            memo.insert(memo_key, None);
+            return None;
+        }
+    };
+    // orientation relative to the class's own rows; only exact orbit
+    // members (tight shapes of matching dims) match
+    let mut found = None;
+    for st in 0u8..8 {
+        let (sw, sh, srows) = transform_content(st, can_w, can_h, &can_rows);
+        if sw == w && sh == h && srows == rows {
+            found = Some(st);
+            break;
+        }
+    }
+    match found {
+        Some(t) => {
+            memo.insert(memo_key, Some((class_key, t)));
+            Some((class_key, t))
+        }
+        None => {
+            memo.insert(memo_key, None);
+            None
+        }
+    }
+}
+
+/// Phase 1 of the trained-atlas encoder: build the class registry from
+/// every atlas window inside the configured size range, then count glyph
+/// coverage per class and placement.
+///
+/// Enumeration covers ALL window positions and sizes within the config —
+/// windows the trainer never declared as standalone patches and windows
+/// crossing or overlapping donor content are candidates like any other.
+/// Classes are keyed by their D4-canonical content; the class descriptor
+/// rect is the first matching atlas window's tight rectangle, whose pixels
+/// equal the canonical rows exactly.
+fn discover_trained(atlas: &TrainedAtlas, glyphs: &[[u8; 8]], config: &PartsConfig) -> Discovery {
+    let mut d = Discovery {
+        class_counts: std::collections::BTreeMap::new(),
+        atom_counts: std::collections::BTreeMap::new(),
+        class_data: std::collections::BTreeMap::new(),
+        class_rect: std::collections::BTreeMap::new(),
+        admit_min: 1,
+    };
+    if config.dictionary_capacity == 0 || glyphs.is_empty() {
+        return d;
+    }
+    let (wmin, wmax) = (config.min_patch_size, config.max_patch_size);
+    let (aw, ah) = (atlas.width(), atlas.height());
+    let mut memo: std::collections::HashMap<u128, Option<(u128, u8)>, FastBuild> =
+        std::collections::HashMap::default();
+    let mut canon_of: std::collections::HashMap<u128, u128, FastBuild> =
+        std::collections::HashMap::default();
+    let mut class_by_canon: std::collections::BTreeMap<u128, u128> =
+        std::collections::BTreeMap::new();
+
+    // ---- pass 1: register the atlas's own windows ----
+    for w in wmin..=wmax {
+        for h in wmin..=wmax {
+            if w > aw || h > ah {
+                continue;
+            }
+            for ay in 0..=(ah - h) {
+                for ax in 0..=(aw - w) {
+                    let rows = atlas.window_rows(ax, ay, w, h);
+                    let k = content_key(w, h, &rows);
+                    if !memo.contains_key(&k) {
+                        classify_trained_window(
+                            &mut memo,
+                            &mut canon_of,
+                            &mut class_by_canon,
+                            &mut d,
+                            k,
+                            w,
+                            h,
+                            &rows,
+                            true,
+                            ax,
+                            ay,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- pass 2: count glyph coverage per class and placement ----
+    let mut seen_class: std::collections::BTreeSet<u128> = std::collections::BTreeSet::new();
+    let mut seen_atom: std::collections::BTreeSet<(u128, u8, u32, u32)> =
+        std::collections::BTreeSet::new();
+    let mut rows_buf = [0u8; 8];
+    for g in glyphs {
+        seen_class.clear();
+        seen_atom.clear();
+        if total_pop(g) == 0 {
+            continue;
+        }
+        for w in wmin..=wmax {
+            for h in wmin..=wmax {
+                for x in 0..=(8 - w) {
+                    for y in 0..=(8 - h) {
+                        for j in 0..h {
+                            rows_buf[j as usize] = extract_row(g[y as usize + j as usize], x, w);
+                        }
+                        let k = content_key(w, h, &rows_buf[..h as usize]);
+                        let hit = match memo.get(&k) {
+                            Some(&hit) => hit,
+                            None => classify_trained_window(
+                                &mut memo,
+                                &mut canon_of,
+                                &mut class_by_canon,
+                                &mut d,
+                                k,
+                                w,
+                                h,
+                                &rows_buf[..h as usize],
+                                false,
+                                0,
+                                0,
+                            ),
+                        };
+                        let (class_key, t) = match hit {
+                            Some(kt) => kt,
+                            None => continue,
+                        };
+                        if seen_class.insert(class_key) {
+                            d.class_counts.entry(class_key).or_insert(0);
+                            *d.class_counts.get_mut(&class_key).unwrap() += 1;
+                        }
+                        let akey = (class_key, t, x as u32, y as u32);
+                        if seen_atom.insert(akey) {
+                            *d.atom_counts.entry(akey).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    d
+}
+
+/// Builds the serialized shared-atlas bitmap from a trained atlas: every
+/// primary descriptor reads its window from these bytes, so the height is
+/// exactly the deepest referenced row and each supplied bit ships exactly
+/// once. `None` when no primary patch references the atlas.
+fn trained_atlas_data(ta: &TrainedAtlas, patches: &[PatchEntry]) -> Option<AtlasData> {
+    let height = patches
+        .iter()
+        .filter(|p| p.alias_of.is_none())
+        .map(|p| p.ay as usize + p.h as usize)
+        .max()?
+        .min(ta.height as usize);
+    let width = ta.width as usize;
+    let row_bytes = width.div_ceil(8);
+    let mut payload = vec![0u8; row_bytes * height];
+    for (y, &row) in ta.rows.iter().take(height).enumerate() {
+        for x in 0..width {
+            if (row >> x) & 1 == 1 {
+                payload[y * row_bytes + (x >> 3)] |= 1 << (7 - (x & 7));
+            }
+        }
+    }
+    Some(AtlasData {
+        width: width as u16,
+        height: height as u16,
+        row_bytes,
+        payload,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Test-only floor-path instrumentation
+// ---------------------------------------------------------------------------
+//
+// Counts how many times the glyph-driven floor is built inside
+// [`PartsFont::encode_with_atlas`]. Tests use it to prove that the
+// candidate-only path ([`PartsFont::encode_atlas_candidate`], the
+// trainer's per-evaluation call) never touches the floor path. Thread-local
+// so parallel test execution cannot cross-contaminate counts. Compiles
+// to nothing outside `cargo test`.
+
+#[cfg(test)]
+thread_local! {
+    static FLOOR_PATH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_floor_path() {
+    FLOOR_PATH_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+/// Test-only: number of floor builds inside `encode_with_atlas` on the
+/// calling thread so far.
+#[cfg(test)]
+pub(crate) fn floor_path_calls_for_test() -> usize {
+    FLOOR_PATH_CALLS.with(std::cell::Cell::get)
+}
+
+/// Test-only: reset the floor-path counter for the calling thread.
+#[cfg(test)]
+pub(crate) fn reset_floor_path_calls_for_test() {
+    FLOOR_PATH_CALLS.with(|c| c.set(0));
 }
 
 // ---------------------------------------------------------------------------
@@ -1453,6 +2077,13 @@ fn build_residual(glyph: &[u8; 8], canvas: u64, row_packed_enabled: bool) -> Res
 // Encoder
 // ---------------------------------------------------------------------------
 
+/// The shared rounding core of the greedy cost model: exactly the
+/// historical inline expression, extracted so the interval cache and the
+/// uncached path cannot drift.
+fn rounded_log2_cost(count: u64, usage_total: u64) -> i64 {
+    ((-((count as f64 / usage_total.max(1) as f64).log2())).round() as i64).clamp(2, 15)
+}
+
 /// Per-atom symbol cost used in the greedy loop: estimated Huffman length or
 /// fixed id width. `usage_total` is the precomputed sum of `usage`.
 fn atom_cost(
@@ -1464,13 +2095,17 @@ fn atom_cost(
 ) -> i64 {
     if huffman_on {
         let count = usage.get(atom_id as usize).copied().unwrap_or(0).max(1);
-        let bits = (-((count as f64 / usage_total.max(1) as f64).log2())).round() as i64;
-        bits.clamp(2, 15)
+        rounded_log2_cost(count, usage_total)
     } else {
         bit_len(atom_count as u64).max(1) as i64
     }
 }
 
+/// Reference-path cost helper (test-only): the optimized path computes
+/// escape costs through `CostState::escape_cost_cached`, which shares the
+/// same `rounded_log2_cost` core. Kept here so the reference greedy is a
+/// verbatim copy of the historical implementation.
+#[cfg(test)]
 fn escape_cost(
     usage: &[u64],
     usage_total: u64,
@@ -1480,16 +2115,454 @@ fn escape_cost(
 ) -> i64 {
     let sym_cost = if huffman_on {
         let count = usage.get(atom_count as usize).copied().unwrap_or(0).max(1);
-        let bits = (-((count as f64 / usage_total.max(1) as f64).log2())).round() as i64;
-        bits.clamp(2, 15)
+        rounded_log2_cost(count, usage_total)
     } else {
         bit_len(atom_count as u64).max(1) as i64
     };
     sym_cost + bit_len(patch_count as u64).max(1) as i64 + 6
 }
 
+// ---------------------------------------------------------------------------
+// Greedy shortlists + exact cost cache
+// ---------------------------------------------------------------------------
+
+/// One per-glyph candidate shortlist entry: the candidate's original index
+/// plus its glyph-specific correct/wrong pixel popcounts (at canvas == 0).
+#[derive(Clone, Copy, Debug)]
+struct ShortlistEntry {
+    ci: u16,
+    pst: u8,
+    psw: u8,
+}
+
+/// Narrowing margin for the cached cost intervals. The f64 division is
+/// correctly rounded and `f64::log2` is accurate to a few ulp, so a margin
+/// of 1e-9 (relative) around each rounding boundary guarantees that a
+/// cache hit reproduces the uncached `rounded_log2_cost` value exactly.
+const COST_INTERVAL_EPS: f64 = 1e-9;
+
+fn floor_to_u64(v: f64) -> u64 {
+    if v <= 0.0 {
+        0
+    } else if v >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        v.floor() as u64
+    }
+}
+
+fn ceil_to_u64(v: f64) -> u64 {
+    if v <= 0.0 {
+        0
+    } else if v >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        v.ceil() as u64
+    }
+}
+
+/// Total-interval `[lo, hi]` on which `rounded_log2_cost(count, total)` is
+/// exactly `bits` (count fixed): the rounding cell
+/// `log2(total/count) ∈ [bits − 0.5, bits + 0.5)` mapped to integer totals
+/// through powers of two, narrowed inward by [`COST_INTERVAL_EPS`]. For
+/// the clamp floors the cell is one-sided.
+fn cost_interval(bits: i64, count: u64) -> (u64, u64) {
+    let c = count as f64;
+    match bits {
+        2 => (
+            0,
+            floor_to_u64(c * (1.0 - COST_INTERVAL_EPS) * (4.0 * std::f64::consts::SQRT_2)),
+        ),
+        15 => (
+            ceil_to_u64(c * (1.0 + COST_INTERVAL_EPS) * (16384.0 * std::f64::consts::SQRT_2)),
+            u64::MAX,
+        ),
+        b => (
+            ceil_to_u64(
+                c * (1.0 + COST_INTERVAL_EPS)
+                    * ((1u64 << (b - 1)) as f64 * std::f64::consts::SQRT_2),
+            ),
+            floor_to_u64(
+                c * (1.0 - COST_INTERVAL_EPS) * ((1u64 << b) as f64 * std::f64::consts::SQRT_2),
+            ),
+        ),
+    }
+}
+
+/// The smallest cost a candidate can ever have in the greedy model:
+/// the `rounded_log2_cost` clamp floor (huffman ids) or the fixed id
+/// width, plus the fixed escape additions. A candidate whose best
+/// possible gain `scale * pst - floor` is not positive can provably
+/// never be selected (every actual gain is `scale * (right - penalty *
+/// wrong) - cost ≤ scale * right ≤ scale * pst`).
+fn candidate_cost_floor(
+    cand: &CandInfo,
+    huffman_ids: bool,
+    atom_count: u16,
+    patch_count: usize,
+) -> i64 {
+    let pib = bit_len(patch_count as u64).max(1) as i64;
+    let abit = bit_len(atom_count as u64).max(1) as i64;
+    if cand.is_escape {
+        if huffman_ids {
+            2 + pib + 6
+        } else {
+            abit + pib + 6
+        }
+    } else if huffman_ids {
+        2
+    } else {
+        abit
+    }
+}
+
+/// Exact memo for the per-pass greedy cost model. Costs are pure
+/// functions of (effective count, usage total): the effective count only
+/// changes when the candidate is picked, and the total only grows, so
+/// each candidate's cost is constant on an integer interval of totals.
+/// Candidates with usage == 0 all share the count-1 entry. Cache hits
+/// are O(1) integer comparisons; misses recompute through the canonical
+/// [`atom_cost`] path, so cached and uncached values cannot drift.
+#[derive(Debug)]
+struct CostState {
+    huffman_on: bool,
+    atom_fixed: i64,
+    escape_fixed: i64,
+    patch_id_bits: i64,
+    /// min cost floor over all candidates (drives the scan stop rule)
+    floor_min: i64,
+    /// running `usage_total` for the current pass
+    total: u64,
+    /// shared entry for candidates with usage == 0 (effective count 1)
+    un: CostEntry,
+    /// escape-symbol (shared count) entry
+    esc: CostEntry,
+    /// per-candidate entries for candidates with usage > 0
+    used: Vec<CostEntry>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CostEntry {
+    bits: i64,
+    count: u64,
+    lo: u64,
+    hi: u64,
+}
+
+impl CostState {
+    fn new(cands: &[CandInfo], config: &PartsConfig, atom_count: u16, patch_count: usize) -> Self {
+        let pib = bit_len(patch_count as u64).max(1) as i64;
+        let abit = bit_len(atom_count as u64).max(1) as i64;
+        let mut floor_min = i64::MAX;
+        for cand in cands {
+            floor_min = floor_min.min(candidate_cost_floor(
+                cand,
+                config.huffman_ids,
+                atom_count,
+                patch_count,
+            ));
+        }
+        CostState {
+            huffman_on: config.huffman_ids,
+            atom_fixed: abit,
+            escape_fixed: abit + pib + 6,
+            patch_id_bits: pib,
+            floor_min,
+            total: 0,
+            un: CostEntry {
+                bits: 0,
+                count: 1,
+                lo: 0,
+                hi: 0,
+            },
+            esc: CostEntry {
+                bits: 0,
+                count: 1,
+                lo: 0,
+                hi: 0,
+            },
+            used: vec![
+                CostEntry {
+                    bits: 0,
+                    count: 0, // 0 = invalid sentinel (real counts are ≥ 1)
+                    lo: 0,
+                    hi: 0,
+                };
+                cands.len()
+            ],
+        }
+    }
+
+    /// Starts a pass: usage is zeroed, so every count resets to its
+    /// effective 1 and the used entries are invalidated.
+    fn reset_pass(&mut self, total0: u64) {
+        self.total = total0;
+        let bits = rounded_log2_cost(1, total0);
+        let (lo, hi) = cost_interval(bits, 1);
+        self.un = CostEntry {
+            bits,
+            count: 1,
+            lo,
+            hi,
+        };
+        self.esc = CostEntry {
+            bits,
+            count: 1,
+            lo,
+            hi,
+        };
+        for entry in &mut self.used {
+            entry.count = 0;
+        }
+    }
+
+    fn atom_cost_cached(&mut self, id: u16, usage: &[u64], atom_count: u16) -> i64 {
+        if !self.huffman_on {
+            return self.atom_fixed;
+        }
+        let u = usage[id as usize];
+        if u == 0 {
+            if !(self.un.lo <= self.total && self.total <= self.un.hi) {
+                let bits = atom_cost(usage, self.total, id, true, atom_count);
+                let (lo, hi) = cost_interval(bits, 1);
+                self.un = CostEntry {
+                    bits,
+                    count: 1,
+                    lo,
+                    hi,
+                };
+            }
+            self.un.bits
+        } else {
+            let cached = &self.used[id as usize];
+            if cached.count == u && cached.lo <= self.total && self.total <= cached.hi {
+                cached.bits
+            } else {
+                let bits = atom_cost(usage, self.total, id, true, atom_count);
+                let (lo, hi) = cost_interval(bits, u);
+                self.used[id as usize] = CostEntry {
+                    bits,
+                    count: u,
+                    lo,
+                    hi,
+                };
+                bits
+            }
+        }
+    }
+
+    fn escape_cost_cached(&mut self, usage: &[u64], atom_count: u16) -> i64 {
+        if !self.huffman_on {
+            return self.escape_fixed;
+        }
+        let sym_count = usage.get(atom_count as usize).copied().unwrap_or(0).max(1);
+        if !(self.esc.count == sym_count && self.esc.lo <= self.total && self.total <= self.esc.hi)
+        {
+            let bits = atom_cost(usage, self.total, atom_count, true, atom_count);
+            let (lo, hi) = cost_interval(bits, sym_count);
+            self.esc = CostEntry {
+                bits,
+                count: sym_count,
+                lo,
+                hi,
+            };
+        }
+        self.esc.bits + self.patch_id_bits + 6
+    }
+
+    /// Refreshes a picked candidate's cache entry right after its usage
+    /// increment (counts only change here within a pass).
+    fn note_pick(&mut self, cand: &CandInfo, usage: &[u64], atom_count: u16) {
+        if !self.huffman_on {
+            return;
+        }
+        if cand.is_escape {
+            let sym_count = usage.get(atom_count as usize).copied().unwrap_or(0).max(1);
+            let bits = atom_cost(usage, self.total, atom_count, true, atom_count);
+            let (lo, hi) = cost_interval(bits, sym_count);
+            self.esc = CostEntry {
+                bits,
+                count: sym_count,
+                lo,
+                hi,
+            };
+        } else {
+            let u = usage[cand.id as usize];
+            let bits = atom_cost(usage, self.total, cand.id, true, atom_count);
+            let (lo, hi) = cost_interval(bits, u);
+            self.used[cand.id as usize] = CostEntry {
+                bits,
+                count: u,
+                lo,
+                hi,
+            };
+        }
+    }
+}
+
+/// Builds one glyph's candidate shortlist: every candidate that can
+/// provably achieve a positive gain (more than its cost floor of correct
+/// pixels), sorted by descending correct-pixel count so later picks scan
+/// strictly shorter prefixes. Members outside the shortlist have their
+/// maximum possible gain `scale * pst - floor ≤ 0` and can never be
+/// selected; candidates with no correct pixels have strictly negative
+/// gain under the OR/XOR model.
+#[allow(clippy::too_many_arguments)]
+fn build_shortlist_for_glyph(
+    glyph: &[u8; 8],
+    stamps: &[u64],
+    pop: &[u8],
+    config: &PartsConfig,
+    floors: &[i64],
+    out: &mut Vec<ShortlistEntry>,
+) {
+    out.clear();
+    let scale = if config.residual_row_packed {
+        RESIDUE_BITS_ROW
+    } else {
+        RESIDUE_BITS_SPARSE
+    };
+    let t = u64_from_glyph(glyph);
+    for (ci, &floor) in floors.iter().enumerate() {
+        let pst = popcount(stamps[ci] & t);
+        if scale * pst as i64 <= floor {
+            continue;
+        }
+        out.push(ShortlistEntry {
+            ci: ci as u16,
+            pst: pst as u8,
+            psw: (pop[ci] as usize - pst as usize) as u8,
+        });
+    }
+    // counting sort by descending pst: stable, so equal-pst entries keep
+    // ascending candidate order — O(k + 65) with no comparator (a
+    // comparison sort here cost more than the scan it accelerates)
+    let mut cnt = [0usize; 65];
+    for entry in out.iter() {
+        cnt[entry.pst as usize] += 1;
+    }
+    let mut start = [0usize; 65];
+    let mut run = 0usize;
+    for p in (0..=64usize).rev() {
+        start[p] = run;
+        run += cnt[p];
+    }
+    let mut cursor = [0usize; 65];
+    let mut sorted = vec![
+        ShortlistEntry {
+            ci: 0,
+            pst: 0,
+            psw: 0
+        };
+        out.len()
+    ];
+    for entry in out.iter() {
+        let p = entry.pst as usize;
+        sorted[start[p] + cursor[p]] = *entry;
+        cursor[p] += 1;
+    }
+    *out = sorted;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn greedy_glyph(
+    glyph: &[u8; 8],
+    shortlist: &[ShortlistEntry],
+    stamps: &[u64],
+    cands: &[CandInfo],
+    costs: &mut CostState,
+    usage: &[u64],
+    atom_count: u16,
+    config: &PartsConfig,
+) -> (Vec<CandInfo>, u64) {
+    let mut chosen: Vec<CandInfo> = Vec::new();
+    let t = u64_from_glyph(glyph);
+    let mut canvas = 0u64;
+    let scale = if config.residual_row_packed {
+        RESIDUE_BITS_ROW
+    } else {
+        RESIDUE_BITS_SPARSE
+    };
+    let max_parts = config.max_parts_per_glyph as usize;
+    if max_parts == 0 || total_pop(glyph) == 0 {
+        return (chosen, canvas);
+    }
+    let penalty = config.wrong_pixel_penalty as i64;
+    while chosen.len() < max_parts {
+        let ncnv = !canvas;
+        let first_pick = canvas == 0;
+        let mut best_gain: i64 = 0;
+        let mut best: Option<(u16, u64)> = None;
+        for entry in shortlist {
+            // Exact stop rule: entries are sorted by non-increasing
+            // correct-pixel count, and every remaining candidate's gain is
+            // at most `scale * pst - floor_min`, which is already strictly
+            // below the running best (ties included), so neither the
+            // candidate nor any later one can win.
+            if scale * entry.pst as i64 - costs.floor_min < best_gain {
+                break;
+            }
+            let ci = entry.ci as usize;
+            let cand = &cands[ci];
+            // Exact current cost for this candidate: unused candidates
+            // share the count-1 entry (usage == 0 ⇒ count is exactly 1),
+            // picked candidates use their own interval-validated entry.
+            let cost = if cand.is_escape {
+                costs.escape_cost_cached(usage, atom_count)
+            } else {
+                costs.atom_cost_cached(cand.id, usage, atom_count)
+            };
+            // Exact per-entry stop: gain ≤ scale·right − cost ≤
+            // scale·pst − cost. Strictly below the running best means the
+            // candidate can neither win nor tie, so it is skipped without
+            // computing right/wrong.
+            if scale * entry.pst as i64 - cost < best_gain {
+                continue;
+            }
+            let (right, wrong) = if first_pick {
+                // canvas == 0: the cached popcounts are the exact values
+                (entry.pst as i64, entry.psw as i64)
+            } else {
+                let st = stamps[ci] & t;
+                let right = popcount(st & ncnv) as i64;
+                // stamps ∩ !canvas = (stamps ∩ !canvas ∩ t) ∪ (stamps ∩
+                // !canvas ∩ !t), a disjoint union, so `wrong` needs no
+                // second masked popcount over the wrong-pixel mask.
+                let wrong = popcount(stamps[ci] & ncnv) as i64 - right;
+                (right, wrong)
+            };
+            if right == 0 {
+                // no fresh correct pixels: the gain is strictly negative
+                continue;
+            }
+            let gain = scale * (right - penalty * wrong) - cost;
+            // The historical scan keeps the first candidate reaching the
+            // maximum gain, i.e. the smallest original index among the
+            // argmax; the (gain, index) tracking below is order
+            // independent and reproduces exactly that.
+            let better = gain > best_gain
+                || (gain == best_gain && best.is_some_and(|(bci, _)| (ci as u16) < bci));
+            if better {
+                best_gain = gain;
+                best = Some((entry.ci, stamps[ci]));
+            }
+        }
+        match best {
+            Some((ci, s)) => {
+                canvas |= s;
+                chosen.push(cands[ci as usize]);
+            }
+            None => break,
+        }
+    }
+    (chosen, canvas)
+}
+
+/// Reference implementation of the pre-shortlist greedy (test-only). The
+/// optimized path must reproduce its choices byte for byte.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn greedy_glyph_reference(
     glyph: &[u8; 8],
     cands: &[CandInfo],
     stamps: &[u64],
@@ -1549,6 +2622,234 @@ fn greedy_glyph(
     (chosen, canvas)
 }
 
+/// Mutable state handed to a greedy rounds implementation. The optimized
+/// and reference implementations are interchangeable: both consume
+/// `glyphs`/`patches`/`cands`/`config` immutably and leave `choices`,
+/// `residuals`, `huffman` and the final pass's `usage` (which feeds the
+/// prune filters) with exactly the same contents.
+struct GreedyIo<'a> {
+    glyphs: &'a [[u8; 8]],
+    patches: &'a [PatchEntry],
+    cands: &'a [CandInfo],
+    config: &'a PartsConfig,
+    atom_count: u16,
+    choices: &'a mut Vec<Vec<CandInfo>>,
+    residuals: &'a mut Vec<Residual>,
+    huffman: &'a mut Option<HuffTable>,
+    usage: &'a mut Vec<u64>,
+}
+
+/// Signature of a greedy rounds implementation (optimized / reference).
+type GreedyFn = fn(GreedyIo<'_>, u32);
+
+/// Per-rebuild greedy state: candidate stamps and popcounts, per-candidate
+/// cost floors, the exact cost-interval cache, and — when the candidate
+/// count is within the cache budget — the per-glyph candidate shortlists.
+/// Built only when a prune/rebuild changes the candidate dictionary
+/// (i.e. at each greedy-rounds invocation), never per pass. The cache is
+/// pure memoization: with the budget exceeded, shortlists are rebuilt per
+/// pass into `scratch` and the selection math is identical either way.
+struct GreedyCache {
+    stamps: Vec<u64>,
+    pop: Vec<u8>,
+    floors: Vec<i64>,
+    costs: CostState,
+    shortlists: Option<Vec<Vec<ShortlistEntry>>>,
+    scratch: Vec<ShortlistEntry>,
+}
+
+/// Memory budget for the cross-pass shortlist cache (4 bytes per entry).
+const SHORTLIST_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+impl GreedyCache {
+    fn new(
+        glyphs: &[[u8; 8]],
+        patches: &[PatchEntry],
+        cands: &[CandInfo],
+        config: &PartsConfig,
+        atom_count: u16,
+    ) -> Self {
+        let stamps = candidate_stamps(patches, cands);
+        let pop: Vec<u8> = stamps.iter().map(|s| popcount(*s) as u8).collect();
+        let floors: Vec<i64> = io_cand_floors(cands, config.huffman_ids, atom_count, patches.len());
+        let cacheable = glyphs
+            .len()
+            .saturating_mul(cands.len().saturating_add(1))
+            .saturating_mul(4)
+            <= SHORTLIST_CACHE_MAX_BYTES;
+        let shortlists = cacheable.then(|| {
+            let mut out: Vec<Vec<ShortlistEntry>> = Vec::with_capacity(glyphs.len());
+            let mut scratch = Vec::new();
+            for g in glyphs {
+                build_shortlist_for_glyph(g, &stamps, &pop, config, &floors, &mut scratch);
+                out.push(std::mem::take(&mut scratch));
+            }
+            out
+        });
+        GreedyCache {
+            costs: CostState::new(cands, config, atom_count, patches.len()),
+            shortlists,
+            scratch: Vec::new(),
+            stamps,
+            pop,
+            floors,
+        }
+    }
+}
+
+fn io_cand_floors(
+    cands: &[CandInfo],
+    huffman_ids: bool,
+    atom_count: u16,
+    patch_count: usize,
+) -> Vec<i64> {
+    cands
+        .iter()
+        .map(|c| candidate_cost_floor(c, huffman_ids, atom_count, patch_count))
+        .collect()
+}
+
+/// The optimized greedy rounds: stamps/popcounts/floors/shortlists and the
+/// cost-interval cache are built once per invocation (i.e. once per
+/// candidate-dictionary change) and reused across the estimate, settle and
+/// final passes. Selection math is identical to the reference
+/// implementation.
+fn run_greedy_rounds(io: GreedyIo<'_>, rounds: u32) {
+    let GreedyIo {
+        glyphs,
+        patches,
+        cands,
+        config,
+        atom_count,
+        choices,
+        residuals,
+        huffman,
+        usage,
+    } = io;
+    let mut cache = GreedyCache::new(glyphs, patches, cands, config, atom_count);
+    let base_total = 8 * (cands.len() + 1) as u64;
+    let mut seen: std::collections::BTreeMap<[u8; 8], usize> = std::collections::BTreeMap::new();
+    for _ in 0..rounds {
+        usage.resize(cands.len() + 1, 0);
+        usage.iter_mut().for_each(|u| *u = 0);
+        let mut usage_sum: u64 = 0;
+        cache.costs.reset_pass(base_total);
+        seen.clear();
+
+        for (gi, g) in glyphs.iter().enumerate() {
+            // repeated glyphs will be carried by dup records;
+            // running the greedy on them would pick records
+            // whose real alternative is a cheap dup reference.
+            // The residual from an empty canvas keeps the mode
+            // selection honest (parts will not look cheaper
+            // than it really is).
+            if seen.insert(*g, gi).is_some() {
+                choices[gi] = Vec::new();
+                residuals[gi] = build_residual(g, 0, config.residual_row_packed);
+                continue;
+            }
+            // The running usage_total (Σusage + base) is mirrored into
+            // `cache.costs.total`, where the interval cache consumes it.
+            let shortlist: &[ShortlistEntry] = match &mut cache.shortlists {
+                Some(lists) => &lists[gi],
+                None => {
+                    build_shortlist_for_glyph(
+                        g,
+                        &cache.stamps,
+                        &cache.pop,
+                        config,
+                        &cache.floors,
+                        &mut cache.scratch,
+                    );
+                    &cache.scratch
+                }
+            };
+            let (used, canvas) = greedy_glyph(
+                g,
+                shortlist,
+                &cache.stamps,
+                cands,
+                &mut cache.costs,
+                usage,
+                atom_count,
+                config,
+            );
+
+            for c in &used {
+                usage[c.id as usize] += 1;
+            }
+            usage_sum += used.len() as u64;
+            cache.costs.total = usage_sum + base_total;
+            for c in &used {
+                cache.costs.note_pick(c, usage, atom_count);
+            }
+            choices[gi] = used;
+            residuals[gi] = build_residual(g, canvas, config.residual_row_packed);
+        }
+        if config.huffman_ids {
+            *huffman = build_huffman(usage);
+        }
+    }
+}
+
+/// Reference implementation of the pre-shortlist greedy rounds
+/// (test-only): the historical per-pass stamp rebuild, per-candidate
+/// `atom_cost`/`escape_cost` calls and full-candidate scans. The
+/// optimized path must reproduce its `choices`/`residuals`/`usage`
+/// exactly.
+#[cfg(test)]
+fn run_greedy_rounds_reference(io: GreedyIo<'_>, rounds: u32) {
+    let GreedyIo {
+        glyphs,
+        patches,
+        cands,
+        config,
+        atom_count,
+        choices,
+        residuals,
+        huffman,
+        usage,
+    } = io;
+    for _ in 0..rounds {
+        *usage = vec![0; cands.len() + 1];
+        let stamps = candidate_stamps(patches, cands);
+        let mut seen: std::collections::BTreeMap<[u8; 8], usize> =
+            std::collections::BTreeMap::new();
+        for (gi, g) in glyphs.iter().enumerate() {
+            // repeated glyphs will be carried by dup records;
+            // running the greedy on them would pick records
+            // whose real alternative is a cheap dup reference.
+            // The residual from an empty canvas keeps the mode
+            // selection honest (parts will not look cheaper
+            // than it really is).
+            if seen.insert(*g, gi).is_some() {
+                choices[gi] = Vec::new();
+                residuals[gi] = build_residual(g, 0, config.residual_row_packed);
+                continue;
+            }
+            let usage_total: u64 = usage.iter().sum::<u64>() + 8 * (cands.len() + 1) as u64;
+            let (used, canvas) = greedy_glyph_reference(
+                g,
+                cands,
+                &stamps,
+                atom_count,
+                patches.len(),
+                config,
+                usage,
+                usage_total,
+            );
+            for c in &used {
+                usage[c.id as usize] += 1;
+            }
+            choices[gi] = used;
+            residuals[gi] = build_residual(g, canvas, config.residual_row_packed);
+        }
+        if config.huffman_ids {
+            *huffman = build_huffman(usage);
+        }
+    }
+}
+
 /// Precomputes each candidate's stamped u64 mask (glyph-independent).
 fn candidate_stamps(patches: &[PatchEntry], cands: &[CandInfo]) -> Vec<u64> {
     cands
@@ -1583,10 +2884,10 @@ fn patches_atoms_cands_rebuild(
         }
     }
     for (old, p) in patches.iter().enumerate() {
-        if keep[old] {
-            if let Some(base) = p.alias_of {
-                keep[base] = true;
-            }
+        if keep[old]
+            && let Some(base) = p.alias_of
+        {
+            keep[base] = true;
         }
     }
     let mut remap: Vec<u16> = vec![u16::MAX; patches.len()];
@@ -1663,100 +2964,140 @@ impl PartsFont {
         }
     }
 
-    /// The parts encoder proper (no raw-floor comparison).
+    /// The parts encoder proper (no raw-floor comparison). Dictionary
+    /// discovery runs over windows extracted from the glyphs themselves.
     fn encode_parts(glyphs: &[[u8; 8]], config: PartsConfig) -> Self {
         let config = config.normalized();
+        let disc = discover_glyph_driven(glyphs, &config);
+        Self::build_from_discovery(glyphs, disc, config, None)
+    }
+
+    /// Test-only: the pre-shortlist glyph-driven encoding. Byte-identity
+    /// tests compare this against the optimized production path.
+    #[cfg(test)]
+    fn encode_parts_reference(glyphs: &[[u8; 8]], config: PartsConfig) -> Self {
+        let config = config.normalized();
+        let disc = discover_glyph_driven(glyphs, &config);
+        Self::build_from_discovery_impl(glyphs, disc, config, None, run_greedy_rounds_reference)
+    }
+
+    /// Test-only: the pre-shortlist trained-atlas candidate encoding.
+    #[cfg(test)]
+    fn encode_atlas_candidate_reference(
+        glyphs: &[[u8; 8]],
+        atlas: &TrainedAtlas,
+        config: PartsConfig,
+    ) -> Self {
+        let config = config.normalized();
+        let disc = discover_trained(atlas, glyphs, &config);
+        Self::build_from_discovery_impl(
+            glyphs,
+            disc,
+            config,
+            Some(atlas),
+            run_greedy_rounds_reference,
+        )
+    }
+
+    /// The trained-atlas candidate encoding: discovers the dictionary from
+    /// the supplied atlas (every axis-aligned window inside the config's
+    /// size range, including never-declared and donor-crossing windows),
+    /// selects glyph modes by exact serialized gain, ships the atlas bitmap
+    /// exactly once — and returns the result WITHOUT computing or comparing
+    /// the glyph-driven raw floor.
+    ///
+    /// [`PartsFont::encode_with_atlas`] is the floor-guarded wrapper around
+    /// this; search loops that keep their own invariant floor (like the
+    /// trainer) call this per candidate and do the single comparison
+    /// themselves.
+    pub fn encode_atlas_candidate(
+        glyphs: &[[u8; 8]],
+        atlas: &TrainedAtlas,
+        config: PartsConfig,
+    ) -> Result<Self, String> {
+        let config = config.normalized();
+        Ok(Self::encode_trained(glyphs, atlas, &config))
+    }
+
+    /// Encodes a glyph list against a trainer-supplied [`TrainedAtlas`].
+    ///
+    /// The patch dictionary is discovered from the atlas itself: every
+    /// axis-aligned window inside the config's size range is a candidate,
+    /// including windows that were never declared as standalone patches
+    /// and windows crossing or overlapping donor content. Matching is
+    /// exact-content over the D4 machinery, so a matched window stamps the
+    /// glyph pixel-exactly; the atlas bitmap ships exactly once and every
+    /// window costs only its descriptor. Glyph modes (parts / residual /
+    /// raw7 / raw8 / dup / tref) are selected by actual serialized gain,
+    /// and the raw floor applies exactly as in [`PartsFont::encode`]: if
+    /// the trained representation fails to amortize the atlas payload,
+    /// the dictionary-free floor font is returned instead of forcing the
+    /// atlas.
+    pub fn encode_with_atlas(
+        glyphs: &[[u8; 8]],
+        atlas: &TrainedAtlas,
+        config: PartsConfig,
+    ) -> Result<Self, String> {
+        let config = config.normalized();
+        let trained = Self::encode_atlas_candidate(glyphs, atlas, config)?;
+        // Test-only instrumentation: this is the invariant glyph-driven
+        // floor the candidate-only API deliberately skips.
+        #[cfg(test)]
+        note_floor_path();
+        let floor = Self::encode_parts(
+            glyphs,
+            PartsConfig {
+                dictionary_capacity: 0,
+                atom_capacity: 0,
+                escape_candidates: 0,
+                ..config
+            },
+        );
+        if floor.encoded_size() < trained.encoded_size() {
+            Ok(floor)
+        } else {
+            Ok(trained)
+        }
+    }
+
+    /// The trained-atlas encoder proper (no floor comparison).
+    fn encode_trained(glyphs: &[[u8; 8]], atlas: &TrainedAtlas, config: &PartsConfig) -> Self {
+        let disc = discover_trained(atlas, glyphs, config);
+        Self::build_from_discovery(glyphs, disc, *config, Some(atlas))
+    }
+
+    /// Everything after dictionary discovery: ranking, orientation entries,
+    /// greedy estimate/settle rounds, pruning, atlas packing, mode
+    /// selection, trefs and serialization. `trained` switches phase 5 to
+    /// the supplied atlas instead of repacking the patch table.
+    fn build_from_discovery(
+        glyphs: &[[u8; 8]],
+        disc: Discovery,
+        config: PartsConfig,
+        trained: Option<&TrainedAtlas>,
+    ) -> Self {
+        Self::build_from_discovery_impl(glyphs, disc, config, trained, run_greedy_rounds)
+    }
+
+    /// As [`Self::build_from_discovery`], with the greedy rounds
+    /// implementation injected so tests can run the reference implementation
+    /// through the identical downstream pipeline.
+    fn build_from_discovery_impl(
+        glyphs: &[[u8; 8]],
+        disc: Discovery,
+        config: PartsConfig,
+        trained: Option<&TrainedAtlas>,
+        greedy: GreedyFn,
+    ) -> Self {
         let n = glyphs.len();
         let dedupe = config.dedupe_glyphs && n <= u16::MAX as usize;
-
-        // ---- phase 1: count D4-canonical patch classes and placed atoms ----
-        //
-        // Every extracted window is canonicalized over the 8 D4 transforms of
-        // its content: the class key is the lexicographically smallest
-        // transformed (w, h, rows), so mirrored and rotated radicals share
-        // one dictionary identity and their occurrence counts merge. Keys are
-        // exact 128-bit packings (no hashing, no collisions, deterministic).
-        let mut class_counts: std::collections::BTreeMap<u128, u32> =
-            std::collections::BTreeMap::new();
-        let mut atom_counts: std::collections::BTreeMap<(u128, u8, u32, u32), u32> =
-            std::collections::BTreeMap::new();
-        let mut canon_memo: std::collections::BTreeMap<u128, (u128, u8)> =
-            std::collections::BTreeMap::new();
-        let mut class_data: std::collections::BTreeMap<u128, (u8, u8, Vec<u8>)> =
-            std::collections::BTreeMap::new();
-        if config.dictionary_capacity > 0 && !glyphs.is_empty() {
-            let mut seen_class: std::collections::BTreeSet<u128> =
-                std::collections::BTreeSet::new();
-            let mut seen_atom: std::collections::BTreeSet<(u128, u8, u32, u32)> =
-                std::collections::BTreeSet::new();
-            let mut rows_buf = [0u8; 8];
-            for g in glyphs {
-                seen_class.clear();
-                seen_atom.clear();
-                if total_pop(g) == 0 {
-                    continue;
-                }
-                for w in config.min_patch_size..=config.max_patch_size {
-                    for h in config.min_patch_size..=config.max_patch_size {
-                        for x in 0..=(8 - w) {
-                            for y in 0..=(8 - h) {
-                                for j in 0..h {
-                                    rows_buf[j as usize] =
-                                        extract_row(g[y as usize + j as usize], x, w);
-                                }
-                                let (cw, hgt) = canonical_patch(w, rows_buf[..h as usize].to_vec());
-                                if hgt.is_empty() {
-                                    continue;
-                                }
-                                let ch = hgt.len() as u8;
-                                if x + cw > 8 || y + ch > 8 {
-                                    continue;
-                                }
-                                let window_key = content_key(cw, ch, &hgt);
-                                let (class_key, s) = match canon_memo.get(&window_key) {
-                                    Some(&(k, s)) => (k, s),
-                                    None => {
-                                        // canonical = lexicographically smallest
-                                        // D4 transform of the window content
-                                        let mut best_k = window_key;
-                                        for t in 1u8..8 {
-                                            let (tw, th, trows) =
-                                                transform_content(t, cw, ch, &hgt);
-                                            let tk = content_key(tw, th, &trows);
-                                            if tk < best_k {
-                                                best_k = tk;
-                                            }
-                                        }
-                                        // orientation s: transform(canonical, s) == window
-                                        let (kw, kh, krows) = unpack_content_key(best_k);
-                                        let mut s = 8u8;
-                                        for st in 0u8..8 {
-                                            let (sw, sh, srows) =
-                                                transform_content(st, kw, kh, &krows);
-                                            if sw == cw && sh == ch && srows == hgt {
-                                                s = st;
-                                                break;
-                                            }
-                                        }
-                                        class_data.insert(best_k, (kw, kh, krows.clone()));
-                                        canon_memo.insert(window_key, (best_k, s));
-                                        (best_k, s)
-                                    }
-                                };
-                                if seen_class.insert(class_key) {
-                                    class_counts.entry(class_key).or_insert(0);
-                                    *class_counts.get_mut(&class_key).unwrap() += 1;
-                                }
-                                let akey = (class_key, s, x as u32, y as u32);
-                                if seen_atom.insert(akey) {
-                                    *atom_counts.entry(akey).or_insert(0) += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let Discovery {
+            class_counts,
+            atom_counts,
+            class_data,
+            class_rect,
+            admit_min,
+        } = disc;
 
         // ---- phase 2: rank classes and atoms, build orientation entries ----
         let mut class_rank: Vec<(u128, u32)> = class_counts.iter().map(|(&k, &c)| (k, c)).collect();
@@ -1765,12 +3106,13 @@ impl PartsFont {
         let selected_classes: std::collections::BTreeSet<u128> =
             class_rank.iter().map(|&(k, _)| k).collect();
 
-        // admitted placed atoms: count >= 2 (count-2 candidates are tested by
-        // the actual serialized result; count-1 standalone patches stay
-        // excluded as uneconomical)
+        // admitted placed atoms: count >= admit_min (count-threshold
+        // candidates are tested by the actual serialized result; the
+        // raw-floor comparison drops the whole dictionary when its
+        // amortization loses)
         let mut atom_rank: Vec<((u128, u8, u32, u32), u32)> = atom_counts
             .iter()
-            .filter(|((k, _, _, _), c)| **c >= 2 && selected_classes.contains(k))
+            .filter(|((k, _, _, _), c)| **c >= admit_min && selected_classes.contains(k))
             .map(|(k, c)| (*k, *c))
             .collect();
         atom_rank.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -1795,13 +3137,17 @@ impl PartsFont {
             };
             let (cw, ch) = (*cw, *ch);
             let crows = crows.clone();
+            // trained classes reference the atlas rectangle that holds
+            // their orientation-0 content; glyph-driven classes start at
+            // (0, 0) and get their rects from the packer in phase 5
+            let (ax0, ay0) = class_rect.get(&ck).copied().unwrap_or((0, 0));
             entry_of.insert((ck, 0), patches.len() as u16);
             patches.push(PatchEntry {
                 w: cw,
                 h: ch,
                 rows: Some(crows.clone()),
-                ax: 0,
-                ay: 0,
+                ax: ax0,
+                ay: ay0,
                 alias_of: None,
                 alias_t: 0,
             });
@@ -1887,54 +3233,25 @@ impl PartsFont {
         } else {
             None
         };
-        let mut usage: Vec<u64> = vec![0; atom_count as usize + 1];
+        let mut usage: Vec<u64> = vec![0; cands.len() + 1];
         let mut choices: Vec<Vec<CandInfo>> = vec![Vec::new(); n];
         let mut residuals: Vec<Residual> = (0..n).map(|_| Residual::default()).collect();
 
-        macro_rules! greedy_rounds {
-            ($rounds:expr) => {
-                for _ in 0..$rounds {
-                    usage = vec![0; cands.len() + 1];
-                    let stamps = candidate_stamps(&patches, &cands);
-                    let mut seen: std::collections::BTreeMap<[u8; 8], usize> =
-                        std::collections::BTreeMap::new();
-                    for (gi, g) in glyphs.iter().enumerate() {
-                        // repeated glyphs will be carried by dup records;
-                        // running the greedy on them would pick records
-                        // whose real alternative is a cheap dup reference.
-                        // The residual from an empty canvas keeps the mode
-                        // selection honest (parts will not look cheaper
-                        // than it really is).
-                        if seen.insert(*g, gi).is_some() {
-                            choices[gi] = Vec::new();
-                            residuals[gi] = build_residual(g, 0, config.residual_row_packed);
-                            continue;
-                        }
-                        let usage_total: u64 =
-                            usage.iter().sum::<u64>() + 8 * (cands.len() + 1) as u64;
-                        let (used, canvas) = greedy_glyph(
-                            g,
-                            &cands,
-                            &stamps,
-                            atom_count,
-                            patches.len(),
-                            &config,
-                            &usage,
-                            usage_total,
-                        );
-                        for c in &used {
-                            usage[c.id as usize] += 1;
-                        }
-                        choices[gi] = used;
-                        residuals[gi] = build_residual(g, canvas, config.residual_row_packed);
-                    }
-                    if config.huffman_ids {
-                        huffman = build_huffman(&usage);
-                    }
-                }
-            };
-        }
-        greedy_rounds!(3);
+        // ---- phase 3: estimate rounds (greedy with iterative costs) ----
+        greedy(
+            GreedyIo {
+                glyphs,
+                patches: &patches,
+                cands: &cands,
+                config: &config,
+                atom_count,
+                choices: &mut choices,
+                residuals: &mut residuals,
+                huffman: &mut huffman,
+                usage: &mut usage,
+            },
+            3,
+        );
 
         // ---- phase 4: drop atoms the greedy never picked (they only add
         //      dictionary weight); the raw-floor comparison in `encode`
@@ -1954,8 +3271,19 @@ impl PartsFont {
             );
         }
 
-        // ---- phase 5: shared atlas packing over the pruned patch table ----
-        let atlas = if config.atlas_shared && !patches.is_empty() {
+        // ---- phase 5: shared atlas over the pruned patch table ----
+        //
+        // Trained mode: the supplied atlas IS the shared bitmap and the
+        // descriptors keep their discovery rects (no repacking — the atlas
+        // ships exactly once). Glyph-driven mode: pack the patch rows into
+        // a fresh compatible-overlap canvas.
+        let atlas = if let Some(ta) = trained {
+            if patches.is_empty() {
+                None
+            } else {
+                trained_atlas_data(ta, &patches)
+            }
+        } else if config.atlas_shared && !patches.is_empty() {
             Some(pack_atlas(&mut patches, config.atlas_width))
         } else {
             None
@@ -1963,7 +3291,20 @@ impl PartsFont {
 
         // ---- phase 6: settle rounds with the pruned dictionary, then drop
         //      atoms left unused by the changed choices ----
-        greedy_rounds!(2);
+        greedy(
+            GreedyIo {
+                glyphs,
+                patches: &patches,
+                cands: &cands,
+                config: &config,
+                atom_count,
+                choices: &mut choices,
+                residuals: &mut residuals,
+                huffman: &mut huffman,
+                usage: &mut usage,
+            },
+            2,
+        );
         {
             let kept: Vec<CandInfo> = cands
                 .iter()
@@ -1978,7 +3319,20 @@ impl PartsFont {
                 kept,
             );
         }
-        greedy_rounds!(1);
+        greedy(
+            GreedyIo {
+                glyphs,
+                patches: &patches,
+                cands: &cands,
+                config: &config,
+                atom_count,
+                choices: &mut choices,
+                residuals: &mut residuals,
+                huffman: &mut huffman,
+                usage: &mut usage,
+            },
+            1,
+        );
 
         // ---- phase 7: mode selection against body-Huffman costs, then
         //      layered serialization ----
@@ -2031,11 +3385,12 @@ impl PartsFont {
             let mut xf: std::collections::BTreeMap<[u8; 8], (u8, u16)> =
                 std::collections::BTreeMap::new();
             for i in 0..n {
-                if modes[i] != MODE_DUP && own_bits[i] > TREF_BITS {
-                    if let Some(&(t, r)) = xf.get(&glyphs[i]) {
-                        modes[i] = MODE_TREF;
-                        tref_refs[i] = Some((t, r));
-                    }
+                if modes[i] != MODE_DUP
+                    && own_bits[i] > TREF_BITS
+                    && let Some(&(t, r)) = xf.get(&glyphs[i])
+                {
+                    modes[i] = MODE_TREF;
+                    tref_refs[i] = Some((t, r));
                 }
                 if matches!(modes[i], MODE_RAW7 | MODE_RAW8 | MODE_PARTS) {
                     for t in 1u8..=7u8 {
@@ -2667,15 +4022,20 @@ impl PartsFont {
                     if t == 0 {
                         return Err("alias transform id 0 is reserved".to_string());
                     }
-                    let (w, h, rows) = transform_content(
-                        t,
-                        patches[base].w,
-                        patches[base].h,
-                        patches[base]
-                            .rows
-                            .as_ref()
-                            .ok_or("alias base carries no rows")?,
-                    );
+                    // the base is an atlas-window primary; its rows come
+                    // from the atlas bitmap (or inline rows for legacy
+                    // entries that carry them)
+                    let b = &patches[base];
+                    let base_rows: Vec<u8> = match (&b.rows, atlas.as_ref()) {
+                        (Some(rows), _) => rows.clone(),
+                        (None, Some(a)) => (0..b.h)
+                            .map(|j| a.row_slice(b.ay + j as u16, b.ax, b.w))
+                            .collect(),
+                        (None, None) => {
+                            return Err("alias base carries no rows".to_string());
+                        }
+                    };
+                    let (w, h, rows) = transform_content(t, b.w, b.h, &base_rows);
                     patches.push(PatchEntry {
                         w,
                         h,
@@ -2686,28 +4046,31 @@ impl PartsFont {
                         alias_t: t,
                     });
                 } else {
-                    let w = (first >> 4) as u64 + 1;
-                    let h = (first & 0xF) as u64 + 1;
+                    // primary: a window into the atlas bitmap
+                    let ax = read_varint(&mut cur, bytes)?;
+                    let ay = read_varint(&mut cur, bytes)?;
+                    if cur >= bytes.len() {
+                        return Err("patch descriptor truncated".to_string());
+                    }
+                    let whb = bytes[cur];
                     cur += 1;
+                    let w = (whb >> 4) as u64 + 1;
+                    let h = (whb & 0xF) as u64 + 1;
                     if w > 8 || h > 8 {
                         return Err("patch dims out of range".to_string());
                     }
-                    let row_len = h as usize;
-                    if cur + row_len > bytes.len() {
-                        return Err("patch rows truncated".to_string());
-                    }
-                    let rows = bytes[cur..cur + row_len].to_vec();
-                    cur += row_len;
-                    let m = width_mask(w as u8);
-                    if rows.iter().any(|r| r & !m != 0) {
-                        return Err("patch row has bits outside width".to_string());
+                    let a = atlas.as_ref().expect("atlas flag set");
+                    let fits = ax.checked_add(w).is_some_and(|v| v <= a.width as u64)
+                        && ay.checked_add(h).is_some_and(|v| v <= a.height as u64);
+                    if !fits {
+                        return Err("atlas window out of range".to_string());
                     }
                     patches.push(PatchEntry {
                         w: w as u8,
                         h: h as u8,
-                        rows: Some(rows),
-                        ax: 0,
-                        ay: 0,
+                        rows: None,
+                        ax: ax as u16,
+                        ay: ay as u16,
                         alias_of: None,
                         alias_t: 0,
                     });
@@ -3924,6 +5287,1120 @@ mod tests {
                     assert_eq!(rows2, rows, "key roundtrip {w}x{h} v{variant}");
                 }
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // TrainedAtlas API
+    // -----------------------------------------------------------------------
+
+    /// Stamps MSB-left pattern rows (masked to `w`) into the atlas with the
+    /// glyph-convention → row-bit conversion.
+    fn stamp(atlas: &mut TrainedAtlas, x: u8, y: u8, w: u8, rows: &[u8]) {
+        for (j, &r) in rows.iter().enumerate() {
+            for k in 0..w {
+                if (r >> (7 - k)) & 1 == 1 {
+                    atlas.set_pixel(x + k, y + j as u8, true).expect("in range");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trained_atlas_api_validation() {
+        // dimension rejection
+        assert!(TrainedAtlas::new(0, 8).is_err());
+        assert!(TrainedAtlas::new(8, 0).is_err());
+        assert!(TrainedAtlas::new(65, 8).is_err());
+        assert!(TrainedAtlas::new(8, 65).is_err());
+        assert!(TrainedAtlas::new(255, 255).is_err());
+        let a = TrainedAtlas::new(64, 64).unwrap();
+        assert_eq!(a.width(), 64);
+        assert_eq!(a.height(), 64);
+        assert_eq!(a.rows().len(), 64);
+        assert!(a.rows().iter().all(|&r| r == 0));
+
+        // from_rows validation
+        assert!(TrainedAtlas::from_rows(0, vec![1]).is_err());
+        assert!(TrainedAtlas::from_rows(65, vec![1]).is_err());
+        assert!(TrainedAtlas::from_rows(8, Vec::new()).is_err());
+        assert!(TrainedAtlas::from_rows(8, vec![0u64; 65]).is_err());
+        // high bits beyond width are rejected
+        assert!(TrainedAtlas::from_rows(4, vec![0x10]).is_err());
+        assert!(TrainedAtlas::from_rows(7, vec![1u64 << 7]).is_err());
+        assert!(TrainedAtlas::from_rows(4, vec![0x1 << 63]).is_err());
+        // in-width bits are fine, including a full 64-bit row
+        assert!(TrainedAtlas::from_rows(4, vec![0xF]).is_ok());
+        assert!(TrainedAtlas::from_rows(64, vec![u64::MAX; 64]).is_ok());
+        let a = TrainedAtlas::from_rows(8, vec![0xAA, 0x55]).unwrap();
+        assert_eq!(a.width(), 8);
+        assert_eq!(a.height(), 2);
+        assert_eq!(a.rows(), &[0xAA, 0x55]);
+        assert!(a.pixel(1, 0) && !a.pixel(0, 0) && a.pixel(6, 1));
+
+        // pixel / set_pixel
+        let mut a = TrainedAtlas::new(8, 4).unwrap();
+        assert!(!a.pixel(3, 2)); // zeroed
+        a.set_pixel(3, 2, true).unwrap();
+        assert!(a.pixel(3, 2));
+        assert_eq!(a.rows()[2], 1 << 3);
+        a.set_pixel(7, 0, true).unwrap();
+        assert_eq!(a.rows()[0], 0x80);
+        a.set_pixel(3, 2, false).unwrap();
+        assert_eq!(a.rows()[2], 0);
+        assert!(!a.pixel(3, 2));
+        // out-of-range reads false; writes error
+        assert!(!a.pixel(8, 0));
+        assert!(!a.pixel(0, 4));
+        assert!(!a.pixel(255, 255));
+        assert!(a.set_pixel(8, 0, true).is_err());
+        assert!(a.set_pixel(0, 4, true).is_err());
+        // a failed write must not mutate
+        assert_eq!(a.rows()[0], 0x80);
+
+        // Clone / PartialEq semantics
+        let b = a.clone();
+        assert_eq!(a, b);
+        let mut c = a.clone();
+        c.set_pixel(0, 3, true).unwrap();
+        assert_ne!(a, c);
+
+        // tight_window mirrors canonical_patch's trims and reports the shift
+        let (cw, rows, shift) = tight_window(4, &[0x00, 0x10, 0x10]);
+        assert_eq!((cw, rows, shift), (1, vec![0x00, 0x80, 0x80], 3));
+        let (cw, rows, shift) = tight_window(3, &[0xE0, 0x40, 0xE0]);
+        assert_eq!((cw, rows, shift), (3, vec![0xE0, 0x40, 0xE0], 0));
+        let (cw, rows, _) = tight_window(4, &[0x00, 0x00, 0x00]);
+        assert_eq!(rows, Vec::<u8>::new());
+        assert_eq!(cw, 4);
+    }
+
+    // -----------------------------------------------------------------------
+    // Trained-atlas encoding
+    // -----------------------------------------------------------------------
+
+    /// The principal's synthetic overlap example (a left and a right donor
+    /// sharing one atlas) extended with a third window that cross-cuts both
+    /// donors' rectangles. The cross window's atlas rect overlaps donor
+    /// pixels — agreement is automatic because overlapping windows read the
+    /// same bitmap — and glyphs are sliding copies of the donor band.
+    #[test]
+    fn trained_overlap_example_with_third_cross_window() {
+        let mut ta = TrainedAtlas::new(16, 6).unwrap();
+        // donor L: 4x3 at (0,0)
+        stamp(&mut ta, 0, 0, 4, &[0xF0, 0x90, 0xF0]);
+        // donor R: 3x3 at (8,0)
+        stamp(&mut ta, 8, 0, 3, &[0xE0, 0xA0, 0xE0]);
+        // connector pixels between them (row 1, cols 4..8)
+        for x in 4..8u8 {
+            ta.set_pixel(x, 1, true).unwrap();
+        }
+        // cross-cutting content below (rows 3..5), some columns under the
+        // donor band
+        stamp(&mut ta, 1, 3, 5, &[0xEC, 0x8A, 0xEC]);
+
+        // glyphs: sliding 8x5 copies of the donor band, bottom rows empty
+        let mut glyphs = Vec::new();
+        for x in 0..=8u8 {
+            let band = ta.window_rows(x, 0, 8, 5);
+            let mut g = [0u8; 8];
+            g[..5].copy_from_slice(&band);
+            glyphs.push(g);
+        }
+        // plus repeated copies so single-use admission is not the only path
+        let dup = glyphs.clone();
+        glyphs.extend_from_slice(&dup);
+
+        for cfg in [PartsConfig::default(), candidate_configs()[3]] {
+            let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("trained encode");
+            assert_eq!(f.glyph_count(), glyphs.len());
+            for (i, g) in glyphs.iter().enumerate() {
+                assert_eq!(
+                    f.decode(i),
+                    Some(*g),
+                    "glyph {i} mismatch (cfg {})",
+                    cfg.label()
+                );
+            }
+            let bytes = f.to_bytes();
+            let f2 = PartsFont::from_bytes(&bytes)
+                .unwrap_or_else(|e| panic!("parse failed ({}): {e}", cfg.label()));
+            for (i, g) in glyphs.iter().enumerate() {
+                assert_eq!(
+                    f2.decode(i),
+                    Some(*g),
+                    "parsed glyph {i} (cfg {})",
+                    cfg.label()
+                );
+            }
+            // deterministic
+            let f_bis = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("encode");
+            assert_eq!(
+                f_bis.to_bytes(),
+                bytes,
+                "nondeterministic (cfg {})",
+                cfg.label()
+            );
+            // never worse than the floor
+            let floor = PartsFont::encode(
+                &glyphs,
+                PartsConfig {
+                    dictionary_capacity: 0,
+                    atom_capacity: 0,
+                    escape_candidates: 0,
+                    ..cfg
+                },
+            );
+            assert!(f.encoded_size() <= floor.encoded_size());
+
+            // engagement: this tiny font's floor usually wins, so inspect
+            // the trained path directly for window/descriptor behavior
+            let tf = PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg).expect("trained encode");
+            let st = tf.stats();
+            assert!(
+                st.atlas_windows >= 3,
+                "expected L, R and cross windows, cfg {}",
+                cfg.label()
+            );
+            let bytes = tf.to_bytes();
+            let f2 = PartsFont::from_bytes(&bytes)
+                .unwrap_or_else(|e| panic!("trained parse failed ({}): {e}", cfg.label()));
+            for (i, g) in glyphs.iter().enumerate() {
+                assert_eq!(
+                    f2.decode(i),
+                    Some(*g),
+                    "trained glyph {i} (cfg {})",
+                    cfg.label()
+                );
+            }
+
+            // some descriptors overlap in the atlas (donor + cross-cut)
+            let rects: Vec<(u16, u16, u16, u16)> = f2
+                .patches
+                .iter()
+                .filter(|p| p.alias_of.is_none())
+                .map(|p| (p.ax, p.ay, p.ax + p.w as u16, p.ay + p.h as u16))
+                .collect();
+            let overlapping = rects.iter().enumerate().any(|(i, &(ax0, ay0, bx0, by0))| {
+                rects[i + 1..].iter().any(|r| {
+                    let (ax1, ay1, bx1, by1) = *r;
+                    ax0 < bx1 && ax1 < bx0 && ay0 < by1 && ay1 < by0
+                })
+            });
+            assert!(
+                overlapping,
+                "expected overlapping atlas-window descriptors (cfg {}): {rects:?}",
+                cfg.label()
+            );
+        }
+    }
+
+    /// Arbitrary atlas windows cost only their descriptor: the bitmap
+    /// payload ships exactly once, matching the supplied atlas bit for bit,
+    /// and per-glyph growth stays at record cost (no per-use bitmap copies).
+    #[test]
+    fn trained_windows_no_duplicate_bitmap_payload() {
+        let mut ta = TrainedAtlas::new(16, 5).unwrap();
+        // pattern P (4x4) and decoy donor D (4x4), plus a connector pixel
+        // row that lets cross-cutting windows (spanning P, the gap and D)
+        // match glyphs built from the whole band
+        stamp(&mut ta, 0, 0, 4, &[0xF0, 0x90, 0x90, 0xF0]);
+        stamp(&mut ta, 12, 0, 4, &[0x0F, 0x09, 0x09, 0x0F]);
+        for x in 5..11u8 {
+            ta.set_pixel(x, 2, true).unwrap();
+        }
+
+        let mut glyphs = Vec::new();
+        // P stamped at every legal placement (zero residual)
+        for x in 0..=4u8 {
+            for y in 0..=4u8 {
+                let mut g = [0u8; 8];
+                for (j, pr) in [0xF0u8, 0x90, 0x90, 0xF0].iter().enumerate() {
+                    g[y as usize + j] |= pr >> x;
+                }
+                glyphs.push(g);
+            }
+        }
+        // band glyphs whose content crosses P, the gap and D
+        for x in [0u8, 2, 4, 6, 8] {
+            let band = ta.window_rows(x, 0, 8, 4);
+            let mut g = [0u8; 8];
+            g[..4].copy_from_slice(&band);
+            glyphs.push(g);
+        }
+        let base_len = glyphs.len();
+        // repeat to grow the font without new content (8x total): dup
+        // records absorb repeats, window usage grows without new bitmap,
+        // and the flat body-table cost amortizes below 8 B/glyph
+        let dup = glyphs.clone();
+        for _ in 0..7 {
+            glyphs.extend_from_slice(&dup);
+        }
+
+        let cfg = PartsConfig {
+            max_patch_size: 4,
+            ..PartsConfig::default()
+        };
+        let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("trained encode");
+        for (i, g) in glyphs.iter().enumerate() {
+            assert_eq!(f.decode(i), Some(*g), "glyph {i}");
+        }
+        // beats the raw floor: parts records ride shared descriptors
+        assert!(
+            f.encoded_size() < glyphs.len() * 8,
+            "trained font {} does not beat raw {}",
+            f.encoded_size(),
+            glyphs.len() * 8
+        );
+
+        // engagement: inspect the trained path (the floor may win for
+        // encode_with_atlas, which must never force an atlas)
+        let tf = PartsFont::encode_atlas_candidate(
+            &glyphs,
+            &ta,
+            PartsConfig {
+                max_patch_size: 4,
+                ..PartsConfig::default()
+            },
+        )
+        .expect("trained encode");
+        let st = tf.stats();
+        assert!(st.atlas_windows >= 2, "P and D (and band windows) expected");
+        // most P placements must ride shared descriptors (a few glyphs may
+        // legitimately keep raw7/raw8 records when body codes win)
+        assert!(
+            st.atlas_primary_uses >= 20,
+            "P placements must mostly ride atoms (stats: {st:?})"
+        );
+
+        // exactly-once payload: serialized atlas bits == trained atlas bits
+        let f2 = PartsFont::from_bytes(&tf.to_bytes()).expect("parse");
+        for (i, g) in glyphs.iter().enumerate() {
+            assert_eq!(f2.decode(i), Some(*g), "parsed glyph {i}");
+        }
+        let a = f2.atlas.as_ref().expect("atlas present");
+        assert_eq!(a.width as u8, ta.width());
+        assert!(a.height as u8 <= ta.height());
+        for y in 0..a.height as u8 {
+            for x in 0..ta.width() {
+                let shipped =
+                    (a.payload[y as usize * a.row_bytes + (x >> 3) as usize] >> (7 - (x & 7))) & 1
+                        == 1;
+                assert_eq!(
+                    shipped,
+                    ta.pixel(x, y),
+                    "atlas bit ({x},{y}) differs between supply and payload"
+                );
+            }
+        }
+        // descriptors only: a handful of primaries for hundreds of glyphs
+        assert!(
+            f2.patches.iter().filter(|p| p.alias_of.is_none()).count() <= 8,
+            "too many primaries: {:?}",
+            f2.patches
+        );
+
+        // tripling the font does not add a single atlas byte: the payload
+        // and descriptor count are identical to the small font's
+        let small = PartsFont::encode_atlas_candidate(
+            &glyphs[..base_len],
+            &ta,
+            PartsConfig {
+                max_patch_size: 4,
+                ..PartsConfig::default()
+            },
+        )
+        .expect("trained encode");
+        let small2 = PartsFont::from_bytes(&small.to_bytes()).expect("parse small");
+        let a_s = small2.atlas.as_ref().expect("atlas present");
+        assert_eq!(
+            a.payload, a_s.payload,
+            "atlas payload must not grow with glyphs"
+        );
+        assert_eq!(
+            f2.patches.len(),
+            small2.patches.len(),
+            "descriptor count must not grow with glyphs"
+        );
+    }
+
+    /// Transformed (D4) windows ride alias entries derived from the primary
+    /// atlas window; no second bitmap is stored for them either.
+    #[test]
+    fn trained_transformed_windows_use_aliases() {
+        let mut ta = TrainedAtlas::new(8, 4).unwrap();
+        // asymmetric 3x2 pattern
+        stamp(&mut ta, 0, 0, 3, &[0xC0, 0x40]);
+
+        let (pw, ph, _) = transform_content(0, 3, 2, &[0xC0, 0x40]);
+        let mut glyphs: Vec<[u8; 8]> = Vec::new();
+        fn push_stamp(glyphs: &mut Vec<[u8; 8]>, t: u8, x: u8, y: u8, pw: u8, ph: u8) {
+            let (_, _, rows) = transform_content(t, pw, ph, &[0xC0, 0x40]);
+            let mut g = [0u8; 8];
+            for (j, &pr) in rows.iter().enumerate() {
+                g[y as usize + j] |= pr >> x;
+            }
+            glyphs.push(g);
+        }
+        // identity placements
+        for (x, y) in [(0u8, 0u8), (1, 2), (3, 1), (5, 4), (2, 5)] {
+            push_stamp(&mut glyphs, 0, x, y, pw, ph);
+        }
+        // every D4 orientation, placed legally
+        for t in 1..8u8 {
+            let (w, h, _) = transform_content(t, pw, ph, &[0xC0, 0x40]);
+            push_stamp(&mut glyphs, t, 8 - w, 7 - h, pw, ph);
+            push_stamp(&mut glyphs, t, 0, 0, pw, ph);
+        }
+        let cfg = PartsConfig {
+            max_patch_size: 3,
+            dictionary_capacity: 16,
+            atom_capacity: 64,
+            ..PartsConfig::default()
+        };
+        let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("trained encode");
+        for (i, g) in glyphs.iter().enumerate() {
+            assert_eq!(f.decode(i), Some(*g), "glyph {i}");
+        }
+        // engagement on the trained path (the floor may win for the public
+        // entry point on this small font)
+        let tf = PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg).expect("trained encode");
+        let st = tf.stats();
+        assert!(st.atlas_windows >= 1, "primary atlas window expected");
+        assert!(
+            st.atlas_alias_uses >= 1,
+            "transformed windows must ride aliases (stats: {st:?})"
+        );
+        assert!(st.atlas_primary_uses >= 1);
+
+        let f2 = PartsFont::from_bytes(&tf.to_bytes()).expect("parse");
+        for (i, g) in glyphs.iter().enumerate() {
+            assert_eq!(f2.decode(i), Some(*g), "parsed glyph {i}");
+        }
+        assert!(f2.stats().atlas_alias_uses >= 1, "aliases survive parsing");
+    }
+
+    /// A zero-bit (or too-small-to-enumerate) atlas cannot amortize its
+    /// payload: the floor font is returned, byte-identical to the plain
+    /// dictionary-free encoding.
+    #[test]
+    fn trained_zero_bit_atlas_falls_to_floor() {
+        let glyphs = synth_font(64, 0x5EED);
+        let zero = TrainedAtlas::new(32, 16).unwrap();
+        for cfg in candidate_configs() {
+            let floor_cfg = PartsConfig {
+                dictionary_capacity: 0,
+                atom_capacity: 0,
+                escape_candidates: 0,
+                ..cfg
+            };
+            let floor = PartsFont::encode(&glyphs, floor_cfg);
+            let trained = PartsFont::encode_with_atlas(&glyphs, &zero, cfg).expect("encode");
+            assert_eq!(trained.to_bytes(), floor.to_bytes(), "cfg {}", cfg.label());
+            assert!(trained.to_bytes()[4] & FLAG_ATLAS == 0, "no atlas may ship");
+            let f2 = PartsFont::from_bytes(&trained.to_bytes()).expect("parse");
+            for (i, g) in glyphs.iter().enumerate() {
+                assert_eq!(f2.decode(i), Some(*g));
+                assert_eq!(f2.decode(i), trained.decode(i));
+            }
+        }
+
+        // empty glyph list with a trained atlas stays valid
+        let f = PartsFont::encode_with_atlas(&[], &zero, PartsConfig::default()).expect("encode");
+        assert_eq!(f.glyph_count(), 0);
+        assert!(PartsFont::from_bytes(&f.to_bytes()).is_ok());
+
+        // atlas narrower than the minimum patch size: nothing enumerable
+        let tiny = TrainedAtlas::new(1, 1).unwrap();
+        let f =
+            PartsFont::encode_with_atlas(&glyphs, &tiny, PartsConfig::default()).expect("encode");
+        for (i, g) in glyphs.iter().enumerate() {
+            assert_eq!(f.decode(i), Some(*g));
+        }
+    }
+
+    /// A small donor atlas over a radical-heavy synthetic font: the trained
+    /// encoding must beat the floor, engage windows and round-trip exactly
+    /// for every candidate config.
+    #[test]
+    fn trained_small_donor_smokes_all_candidates() {
+        let glyphs = synth_font(300, 0xA11CE);
+        let mut ta = TrainedAtlas::new(24, 16).unwrap();
+        // donor windows: the radicals synth_font is built from, at
+        // deterministic slots (this simulates trainer output; no search)
+        stamp(&mut ta, 0, 0, 3, &[0xE0, 0x40, 0xE0]);
+        stamp(&mut ta, 6, 0, 4, &[0xF0, 0x90, 0xF0, 0x90]);
+        stamp(&mut ta, 12, 0, 3, &[0xC0, 0x60, 0xC0]);
+        stamp(&mut ta, 18, 0, 3, &[0xF8, 0x88, 0xF8]);
+        // a wide cross-cutting strip overlapping two donor columns
+        stamp(&mut ta, 2, 6, 4, &[0xB0, 0xA0]);
+
+        let mut report = Vec::new();
+        for cfg in candidate_configs() {
+            let floor_cfg = PartsConfig {
+                dictionary_capacity: 0,
+                atom_capacity: 0,
+                escape_candidates: 0,
+                ..cfg
+            };
+            let floor = PartsFont::encode(&glyphs, floor_cfg);
+            let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("encode");
+            assert_eq!(f.glyph_count(), glyphs.len());
+            for (i, g) in glyphs.iter().enumerate() {
+                assert_eq!(
+                    f.decode(i),
+                    Some(*g),
+                    "glyph {i} mismatch (cfg {})",
+                    cfg.label()
+                );
+            }
+            assert!(
+                f.encoded_size() <= floor.encoded_size(),
+                "trained {} exceeds floor {} (cfg {})",
+                f.encoded_size(),
+                floor.encoded_size(),
+                cfg.label()
+            );
+            let f2 = PartsFont::from_bytes(&f.to_bytes())
+                .unwrap_or_else(|e| panic!("parse (cfg {}): {e}", cfg.label()));
+            for (i, g) in glyphs.iter().enumerate() {
+                assert_eq!(f2.decode(i), Some(*g), "parsed (cfg {})", cfg.label());
+            }
+            let again = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("encode");
+            assert_eq!(
+                again.to_bytes(),
+                f.to_bytes(),
+                "determinism (cfg {})",
+                cfg.label()
+            );
+            let trained_raw =
+                PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg).expect("trained encode");
+            let st = trained_raw.stats();
+            report.push(format!(
+                "  {}: trained {} (trained-before-floor {}, windows {}, primary_uses {}, alias_uses {}) (floor {})",
+                cfg.label(),
+                f.encoded_size(),
+                trained_raw.encoded_size(),
+                st.atlas_windows,
+                st.atlas_primary_uses,
+                st.atlas_alias_uses,
+                floor.encoded_size()
+            ));
+        }
+        println!("trained small donor smoke sizes:\n{}", report.join("\n"));
+    }
+
+    /// All five glyph modes stay reachable under trained-atlas encoding:
+    /// raw7 bodies, a raw8 ring glyph, dup followers, whole-glyph trefs and
+    /// parts records riding donor windows.
+    #[test]
+    fn trained_all_modes_engage() {
+        let mut ta = TrainedAtlas::new(16, 8).unwrap();
+        let radical = [0xE0u8, 0x40, 0xE0];
+        stamp(&mut ta, 0, 0, 3, &radical);
+
+        let dense_root = [
+            0b10110100u8,
+            0b01101010,
+            0b11010011,
+            0b10001101,
+            0b01110100,
+            0b11001010,
+            0b10110011,
+            0,
+        ];
+        let mirrored = transform_content(1, 8, 8, &dense_root).2;
+        let mut m = [0u8; 8];
+        m.copy_from_slice(&mirrored);
+        let mut glyphs = vec![dense_root, m, m]; // tref source, tref, dup
+        // radical variants composed from the donor window
+        for i in 0..24u8 {
+            let mut g = [0u8; 8];
+            let x = i % 5;
+            let y = (i / 5) % 5;
+            for (j, &pr) in radical.iter().enumerate() {
+                g[y as usize + j] |= pr >> x;
+            }
+            g[7] = if i % 7 == 0 { 1 } else { 0 }; // force some raw8s
+            glyphs.push(g);
+        }
+        glyphs.push([0xFF; 8]); // ring glyph -> raw8
+
+        let cfg = PartsConfig {
+            max_patch_size: 3,
+            dictionary_capacity: 16,
+            atom_capacity: 64,
+            ..PartsConfig::default()
+        };
+        let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("trained encode");
+        for (i, g) in glyphs.iter().enumerate() {
+            assert_eq!(f.decode(i), Some(*g), "glyph {i}");
+        }
+        let st = f.stats();
+        assert!(st.raw7 >= 1, "raw7 expected: {st:?}");
+        assert!(st.raw8 >= 1, "raw8 expected: {st:?}");
+        assert!(st.dup >= 1, "dup expected: {st:?}");
+        assert!(st.trefs >= 1, "tref expected: {st:?}");
+        assert!(st.parts >= 1, "parts expected: {st:?}");
+
+        let f2 = PartsFont::from_bytes(&f.to_bytes()).expect("parse");
+        for (i, g) in glyphs.iter().enumerate() {
+            assert_eq!(f2.decode(i), Some(*g), "parsed glyph {i}");
+        }
+    }
+
+    /// The candidate-only API performs exactly the trained encoding and
+    /// never touches the glyph-driven floor path — proven by the test-only
+    /// floor-path counter and behaviorally: on a scenario where the
+    /// trained candidate loses to the floor, the candidate API still
+    /// returns the (larger) trained font while `encode_with_atlas` returns
+    /// the floor.
+    #[test]
+    fn atlas_candidate_skips_the_floor_path() {
+        // A scenario where the trained candidate net-loses to the floor
+        // (dictionary costs exceed parts savings on this noisy font).
+        let glyphs = synth_font(300, 0xA11CE);
+        let mut ta = TrainedAtlas::new(24, 16).unwrap();
+        stamp(&mut ta, 0, 0, 3, &[0xE0, 0x40, 0xE0]);
+        stamp(&mut ta, 6, 0, 4, &[0xF0, 0x90, 0xF0, 0x90]);
+        stamp(&mut ta, 12, 0, 3, &[0xC0, 0x60, 0xC0]);
+        stamp(&mut ta, 18, 0, 3, &[0xF8, 0x88, 0xF8]);
+        stamp(&mut ta, 2, 6, 4, &[0xB0, 0xA0]);
+        let cfg = PartsConfig {
+            max_patch_size: 4,
+            ..PartsConfig::default()
+        };
+
+        reset_floor_path_calls_for_test();
+        let candidate =
+            PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg).expect("candidate encode");
+        assert_eq!(
+            floor_path_calls_for_test(),
+            0,
+            "candidate-only must not build the floor"
+        );
+
+        let with_atlas =
+            PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("floor-guarded encode");
+        assert_eq!(
+            floor_path_calls_for_test(),
+            1,
+            "encode_with_atlas must build the floor exactly once"
+        );
+
+        // Behavioral proof: the candidate may exceed the floor — a secret
+        // internal floor comparison would have clamped it.
+        assert!(
+            candidate.encoded_size() > with_atlas.encoded_size(),
+            "scenario must be a floor win: candidate {} vs guarded {}",
+            candidate.encoded_size(),
+            with_atlas.encoded_size()
+        );
+        // And the guarded wrapper is exactly min(candidate, floor):
+        // floor bytes here (this scenario is a floor win by construction).
+        let floor = PartsFont::encode(
+            &glyphs,
+            PartsConfig {
+                dictionary_capacity: 0,
+                atom_capacity: 0,
+                escape_candidates: 0,
+                ..cfg
+            },
+        );
+        assert_eq!(with_atlas.to_bytes(), floor.to_bytes());
+        for (i, g) in glyphs.iter().enumerate() {
+            assert_eq!(candidate.decode(i), Some(*g), "candidate glyph {i}");
+        }
+        let parsed = PartsFont::from_bytes(&candidate.to_bytes()).expect("candidate parses");
+        for (i, g) in glyphs.iter().enumerate() {
+            assert_eq!(parsed.decode(i), Some(*g), "parsed candidate glyph {i}");
+        }
+    }
+
+    /// `encode_with_atlas` remains exactly min(candidate, floor) with the
+    /// documented tie rule (equal sizes keep the candidate), across
+    /// scenarios that cover floor wins, ties and candidate wins.
+    #[test]
+    fn encode_with_atlas_is_min_of_candidate_and_floor() {
+        let glyphs = synth_font(200, 0xBEEF);
+        // A donor atlas with real radical content (strong candidate).
+        let mut ta = TrainedAtlas::new(24, 16).unwrap();
+        stamp(&mut ta, 0, 0, 3, &[0xE0, 0x40, 0xE0]);
+        stamp(&mut ta, 6, 0, 4, &[0xF0, 0x90, 0xF0, 0x90]);
+        stamp(&mut ta, 12, 0, 3, &[0xC0, 0x60, 0xC0]);
+        stamp(&mut ta, 18, 0, 3, &[0xF8, 0x88, 0xF8]);
+        // A zero atlas (candidate equals the floor structure).
+        let zero = TrainedAtlas::new(32, 16).unwrap();
+
+        let mut saw_floor_win = false;
+        let mut saw_candidate_win = false;
+        for (scenario, atlas) in [("donor", &ta), ("zero", &zero)] {
+            for cfg in candidate_configs() {
+                let candidate =
+                    PartsFont::encode_atlas_candidate(&glyphs, atlas, cfg).expect("candidate");
+                let floor = PartsFont::encode(
+                    &glyphs,
+                    PartsConfig {
+                        dictionary_capacity: 0,
+                        atom_capacity: 0,
+                        escape_candidates: 0,
+                        ..cfg
+                    },
+                );
+                let guarded = PartsFont::encode_with_atlas(&glyphs, atlas, cfg).expect("guarded");
+                let expect = if floor.encoded_size() < candidate.encoded_size() {
+                    saw_floor_win = true;
+                    floor
+                } else {
+                    saw_candidate_win =
+                        saw_candidate_win || candidate.encoded_size() <= floor.encoded_size();
+                    candidate
+                };
+                assert_eq!(
+                    guarded.to_bytes(),
+                    expect.to_bytes(),
+                    "scenario {scenario} cfg {}",
+                    cfg.label()
+                );
+            }
+        }
+        assert!(saw_floor_win, "scenario set must cover floor wins");
+        assert!(
+            saw_candidate_win,
+            "scenario set must cover candidate wins/ties"
+        );
+    }
+
+    /// The optimized greedy must reproduce the pre-shortlist encoder byte
+    /// for byte. Covers wrong-pixel/overlapping dictionaries (synth noise
+    /// fonts, conflicting-overlap glyphs), blank glyphs, duplicate glyph
+    /// bodies, all five candidate configs (separate + atlas layouts, fixed
+    /// and huffman ids, escapes) and every prune/rebuild point.
+    #[test]
+    fn greedy_reference_byte_identity_glyph_driven() {
+        // conflicting-overlap glyphs: dictionary candidates share columns
+        // while disagreeing on overlap pixels (wrong-pixel heavy)
+        let conflict: Vec<[u8; 8]> = (0..16usize)
+            .map(|i| {
+                let mut g = [0u8; 8];
+                if i % 2 == 0 {
+                    g[0] |= 0b1111_0000;
+                    g[2 + (i % 3)] |= 0b0111_0000;
+                    g[3 + (i % 3)] |= 0b1111_0000;
+                    g[6] |= 0b0000_1000;
+                } else {
+                    g[1 + (i % 4)] |= 0b1111_0000;
+                    g[4] |= 0b0011_1000;
+                    g[5] |= 0b0011_1100;
+                }
+                g
+            })
+            .collect();
+        // blanks, ring glyphs (raw8), dense outliers and duplicates
+        let mut dup_heavy = synth_font(80, 99);
+        for _ in 0..30 {
+            dup_heavy.push(dup_heavy[3]);
+        }
+        dup_heavy.push([0u8; 8]);
+        dup_heavy.push([0xFF; 8]);
+        let scenarios: Vec<(&str, Vec<[u8; 8]>)> = vec![
+            ("synth-a", synth_font(180, 0xC0FFEE)),
+            ("synth-b", synth_font(150, 42)),
+            ("conflict", conflict),
+            ("dup-heavy", dup_heavy),
+            (
+                "blank-ring",
+                vec![
+                    [0u8; 8],
+                    [0xFF; 8],
+                    glyph_from_rows(["##..##.."; 8]),
+                    [0u8; 8],
+                ],
+            ),
+        ];
+        for (si, glyphs) in &scenarios {
+            let glyphs: &[[u8; 8]] = glyphs;
+            for cfg in candidate_configs() {
+                // compare the unguarded parts attempts: the floor-guarded
+                // `encode` wrapper would hide a candidate behind the floor
+                // font whenever the dictionary loses, which is expected
+                // behavior, not a greedy divergence
+                let new = PartsFont::encode_parts(glyphs, cfg.clone()).to_bytes();
+                let reference = PartsFont::encode_parts_reference(glyphs, cfg.clone()).to_bytes();
+                assert_eq!(
+                    new,
+                    reference,
+                    "glyph-driven scenario {si} cfg {}",
+                    cfg.label()
+                );
+            }
+        }
+    }
+
+    /// The optimized trained path must reproduce the pre-shortlist
+    /// trained-atlas candidate encoding byte for byte, across donor
+    /// atlases whose windows are used directly, transformed (D4) and
+    /// cross-cutting, with wrong-pixel overlaps and blanks in the font.
+    #[test]
+    fn greedy_reference_byte_identity_trained() {
+        let mut ta = TrainedAtlas::new(24, 16).unwrap();
+        stamp(&mut ta, 0, 0, 3, &[0xE0, 0x40, 0xE0]);
+        stamp(&mut ta, 6, 0, 4, &[0xF0, 0x90, 0xF0, 0x90]);
+        stamp(&mut ta, 12, 0, 3, &[0xC0, 0x60, 0xC0]);
+        stamp(&mut ta, 18, 0, 3, &[0xF8, 0x88, 0xF8]);
+        stamp(&mut ta, 2, 6, 4, &[0xB0, 0xA0]);
+        let mut glyphs = Vec::new();
+        // direct windows, wrong-pixel noise, transformed windows
+        for i in 0..60usize {
+            let mut g = [0u8; 8];
+            let x = (i % 5) as u8;
+            let y = ((i / 5) % 5) as u8;
+            for (j, &pr) in [0xE0u8, 0x40, 0xE0].iter().enumerate() {
+                g[y as usize + j] |= pr >> x;
+            }
+            if i % 4 == 0 {
+                g[7 - (i % 3)] |= 1 << (6 - (i % 6)); // noise: residual/wrong pixels
+            }
+            glyphs.push(g);
+            let (tw, th, trows) = transform_content(1 + (i % 7) as u8, 3, 3, &[0xE0, 0x40, 0xE0]);
+            let mut tg = [0u8; 8];
+            for (j, &pr) in trows.iter().enumerate() {
+                tg[y as usize + j] |= pr >> x.min(8 - tw);
+            }
+            let _ = th;
+            glyphs.push(tg);
+            // band glyphs crossing the atlas strip
+            if i % 6 == 0 {
+                let band = ta.window_rows(1, 5, 8, 3);
+                let mut bg = [0u8; 8];
+                bg[..3].copy_from_slice(&band);
+                glyphs.push(bg);
+            }
+        }
+        glyphs.push([0u8; 8]);
+        glyphs.push([0xFF; 8]);
+        let zero = TrainedAtlas::new(16, 8).unwrap();
+        for (si, atlas) in [("donor", &ta), ("zero", &zero)] {
+            for cfg in candidate_configs() {
+                let new = PartsFont::encode_atlas_candidate(&glyphs, atlas, cfg.clone())
+                    .unwrap()
+                    .to_bytes();
+                let reference =
+                    PartsFont::encode_atlas_candidate_reference(&glyphs, atlas, cfg.clone())
+                        .to_bytes();
+                assert_eq!(new, reference, "trained scenario {si} cfg {}", cfg.label());
+            }
+        }
+    }
+
+    /// Release-gated byte-identity of the optimized greedy against the
+    /// pre-shortlist reference on the real misaki font (both the
+    /// glyph-driven and the trained candidate encodes). Not a training
+    /// run — two encode passes per config.
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn greedy_reference_real_font_byte_identity() {
+        let (glyphs, ta) = real_font_with_donor_atlas();
+        for cfg in [
+            candidate_configs()[0].clone(),
+            candidate_configs()[1].clone(),
+        ] {
+            // compare the unguarded parts attempts: on the real font the
+            // dictionary loses to the raw floor, so the floor-guarded
+            // `encode` legitimately returns the floor font, which would
+            // mask (not break) a greedy divergence
+            let new_g = PartsFont::encode_parts(&glyphs, cfg.clone()).to_bytes();
+            let ref_g = PartsFont::encode_parts_reference(&glyphs, cfg.clone()).to_bytes();
+            assert_eq!(new_g, ref_g, "real font glyph-driven cfg {}", cfg.label());
+            let new_t = PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg.clone())
+                .unwrap()
+                .to_bytes();
+            let ref_t =
+                PartsFont::encode_atlas_candidate_reference(&glyphs, &ta, cfg.clone()).to_bytes();
+            assert_eq!(new_t, ref_t, "real font trained cfg {}", cfg.label());
+        }
+    }
+
+    /// Trained bytes are deterministic and to_bytes -> from_bytes ->
+    /// to_bytes is stable, including atlas-flagged payloads.
+    #[test]
+    fn trained_deterministic_and_stable_bytes() {
+        let glyphs = synth_font(120, 77);
+        let mut ta = TrainedAtlas::new(16, 8).unwrap();
+        stamp(&mut ta, 0, 0, 3, &[0xE0, 0x40, 0xE0]);
+        stamp(&mut ta, 8, 2, 4, &[0xF0, 0x90, 0xF0, 0x90]);
+        for cfg in candidate_configs() {
+            let a = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("encode");
+            let b = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("encode");
+            assert_eq!(a.to_bytes(), b.to_bytes(), "cfg {}", cfg.label());
+            let f2 = PartsFont::from_bytes(&a.to_bytes()).expect("parse");
+            assert_eq!(
+                f2.to_bytes(),
+                a.to_bytes(),
+                "unstable bytes (cfg {})",
+                cfg.label()
+            );
+            let f3 = PartsFont::from_bytes(&f2.to_bytes()).expect("reparse");
+            assert_eq!(
+                f3.to_bytes(),
+                a.to_bytes(),
+                "unstable reparse (cfg {})",
+                cfg.label()
+            );
+        }
+    }
+
+    /// Hand-crafted atlas-mode MPT3: a valid descriptor parses and decodes,
+    /// while out-of-bounds windows, reserved transforms and truncated or
+    /// cyclic alias descriptors are rejected by the checked parser.
+    #[test]
+    fn trained_malformed_descriptors_rejected() {
+        // one parts-mode glyph; body tables absent so the glyph must not be
+        // raw7. Streams: mode = MODE_PARTS; exception = plen 1, atom 0,
+        // sparse residual selector, count 0.
+        let craft = |descriptor: &[u8], patch_count: u64, extra_payload: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&MAGIC);
+            out.push(FLAG_ATLAS);
+            write_varint(&mut out, 1); // glyph count
+            write_varint(&mut out, patch_count);
+            write_varint(&mut out, 8); // atlas width
+            write_varint(&mut out, 4); // atlas height
+            out.extend_from_slice(&[0b1100_0000, 0b0110_0000, 0, 0]); // payload
+            out.extend_from_slice(extra_payload);
+            out.extend_from_slice(descriptor);
+            write_varint(&mut out, 1); // atom count
+            write_varint(&mut out, 0); // atom patch id
+            out.push(0); // atom pos (x=0, y=0)
+            write_varint(&mut out, 1); // block count
+            write_varint(&mut out, 0); // mode bit
+            write_varint(&mut out, 0); // body bit
+            write_varint(&mut out, 0); // exc bit
+            write_varint(&mut out, 3); // mode bits
+            write_varint(&mut out, 0); // body bits
+            write_varint(&mut out, 12); // exc bits
+            out.push(0x40); // mode stream: symbol 2 (parts), 3 bits
+            out.extend_from_slice(&[0b0001_0000, 0x00]); // plen 1, sym 0, sel 0, count 0
+            let c = fnv1a(&out);
+            out.extend_from_slice(&c.to_le_bytes());
+            out
+        };
+        let reseal = |mut b: Vec<u8>| -> Vec<u8> {
+            let n = b.len();
+            let c = fnv1a(&b[..n - 4]);
+            b[n - 4..].copy_from_slice(&c.to_le_bytes());
+            b
+        };
+
+        // the valid font parses and decodes through the new descriptor path
+        let good = craft(&[0u8, 0, 0x11], 1, &[]); // 2x2 window at (0,0)
+        let f = PartsFont::from_bytes(&good).expect("valid atlas font must parse");
+        assert_eq!(
+            f.decode(0),
+            Some([0b1100_0000, 0b0100_0000, 0, 0, 0, 0, 0, 0])
+        );
+
+        // window crossing the right atlas edge
+        let b = craft(&[7u8, 0, 0x11], 1, &[]);
+        assert!(PartsFont::from_bytes(&reseal(b)).is_err(), "ax oob");
+        // window crossing the bottom atlas edge
+        let b = craft(&[0u8, 3, 0x11], 1, &[]);
+        assert!(PartsFont::from_bytes(&reseal(b)).is_err(), "ay oob");
+        // window larger than the atlas in both directions at once
+        let b = craft(&[4u8, 2, 0x77], 1, &[]);
+        assert!(PartsFont::from_bytes(&reseal(b)).is_err(), "big window oob");
+        // truncated descriptor (missing wh byte)
+        let b = craft(&[0u8, 0], 1, &[]);
+        assert!(
+            PartsFont::from_bytes(&reseal(b)).is_err(),
+            "truncated descriptor"
+        );
+        // alias with out-of-range base
+        let b = craft(&[0x85u8, 0x00], 1, &[]);
+        assert!(PartsFont::from_bytes(&reseal(b)).is_err(), "alias base oob");
+        // alias with reserved transform 0
+        let b = craft(&[0x80u8, 0x00], 2, &[0u8, 0, 0x11]);
+        assert!(PartsFont::from_bytes(&reseal(b)).is_err(), "alias t=0");
+        // alias of an alias
+        let b = craft(&[0x81u8, 0x01], 3, &[0u8, 0, 0x11, 0x81, 0x00]);
+        assert!(PartsFont::from_bytes(&reseal(b)).is_err(), "alias of alias");
+        // alias with a valid base parses, and its rows are the transformed
+        // primary window (t=2 flips the 2x2 window vertically)
+        let b = craft(&[0x82u8, 0x00], 2, &[0u8, 0, 0x11]);
+        let f = PartsFont::from_bytes(&reseal(b)).expect("alias font must parse");
+        assert_eq!(f.patches.len(), 2);
+        assert_eq!(f.patches[1].alias_t, 2);
+        // corrupted magic / checksum still rejected
+        let mut b = good.clone();
+        b[0] = b'X';
+        assert!(PartsFont::from_bytes(&b).is_err());
+        let mut b = good.clone();
+        let n = b.len();
+        b[n - 5] ^= 0xFF;
+        assert!(PartsFont::from_bytes(&b).is_err());
+    }
+
+    /// The glyph-driven shared-atlas layout (FLAG_ATLAS with descriptors
+    /// ax/ay/wh) now round-trips through from_bytes — previously the parser
+    /// only accepted inline patch rows, so true atlas fonts were unparseable.
+    #[test]
+    fn mpt3_atlas_glyph_driven_layout_parses() {
+        let mut glyphs = Vec::new();
+        for i in 0..8usize {
+            for j in 0..8usize {
+                let mut g = [0u8; 8];
+                for g_row in g.iter_mut().take(7) {
+                    *g_row = (((i * 17 + 16) & 0xF0) | ((j * 29 + 2) & 0x0E)) as u8;
+                }
+                glyphs.push(g);
+            }
+        }
+        let cfg = PartsConfig {
+            atlas_shared: true,
+            atlas_width: 32,
+            min_patch_size: 2,
+            max_patch_size: 7,
+            dictionary_capacity: 64,
+            atom_capacity: 128,
+            max_parts_per_glyph: 3,
+            huffman_ids: false,
+            dedupe_glyphs: false,
+            escape_candidates: 0,
+            ..PartsConfig::default()
+        };
+        let f = PartsFont::encode_parts(&glyphs, cfg);
+        assert!(
+            f.to_bytes()[4] & FLAG_ATLAS != 0,
+            "test requires the parts attempt to ship an atlas"
+        );
+        let f2 = PartsFont::from_bytes(&f.to_bytes())
+            .unwrap_or_else(|e| panic!("glyph-driven atlas font must parse: {e}"));
+        assert_eq!(f2.to_bytes(), f.to_bytes(), "stable bytes");
+        for (i, g) in glyphs.iter().enumerate() {
+            assert_eq!(f2.decode(i), Some(*g), "glyph {i}");
+        }
+        // the same bytes open through the common wrapper framing path too
+        // (PartsFont::from_bytes is what parts_codec::open calls).
+    }
+
+    /// Real-font smoke (debug-friendly): the trained encoder over the
+    /// actual misaki atlas (6953 glyphs) with a deterministic donor atlas,
+    /// exact decode for the default candidate config. The heavier
+    /// all-candidate sweep runs in `trained_real_font_all_candidates`
+    /// (release-gated: the shared greedy over patch sizes 3..7 costs ~30 s
+    /// per config in debug, ~4 s in release).
+    #[test]
+    fn trained_real_font_default_config() {
+        let (glyphs, ta) = real_font_with_donor_atlas();
+        let cfg = candidate_configs()[0];
+        let t0 = std::time::Instant::now();
+        let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("trained encode");
+        for (i, g) in glyphs.iter().enumerate() {
+            assert_eq!(
+                f.decode(i),
+                Some(*g),
+                "real glyph {i} mismatch (cfg {})",
+                cfg.label()
+            );
+        }
+        let f2 = PartsFont::from_bytes(&f.to_bytes())
+            .unwrap_or_else(|e| panic!("parse (cfg {}): {e}", cfg.label()));
+        for (i, g) in glyphs.iter().enumerate() {
+            assert_eq!(
+                f2.decode(i),
+                Some(*g),
+                "real parsed glyph {i} (cfg {})",
+                cfg.label()
+            );
+        }
+        let trained_raw =
+            PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg).expect("trained encode");
+        let st = trained_raw.stats();
+        println!(
+            "  real font trained {} B (trained-before-floor {} B, floor {} B) atlas_windows {} primary_uses {} alias_uses {} [{:?}]",
+            f.encoded_size(),
+            trained_raw.encoded_size(),
+            f.encoded_size(),
+            st.atlas_windows,
+            st.atlas_primary_uses,
+            st.atlas_alias_uses,
+            t0.elapsed()
+        );
+    }
+
+    /// Builds the real 6953-glyph font and a deterministic 64x64 donor
+    /// atlas: the top-left 4x4 window of 256 evenly sampled glyphs on a
+    /// disjoint grid (supplied input — no search or optimization here).
+    fn real_font_with_donor_atlas() -> (Vec<[u8; 8]>, TrainedAtlas) {
+        let atlas_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../source-fonts/misaki_png_2021-05-05a/misaki_mincho.png");
+        let atlas = crate::atlas::Atlas::load_png(atlas_path).expect("atlas loads");
+        let (font, _report) = crate::font::FontData::build(&atlas).expect("mapping succeeds");
+        let glyphs: Vec<[u8; 8]> = font.glyphs().iter().map(|g| g.to_bytes()).collect();
+        assert_eq!(glyphs.len(), 6953, "real atlas glyph count");
+
+        let mut ta = TrainedAtlas::new(64, 64).unwrap();
+        let slots = 256usize;
+        let step = glyphs.len() / slots;
+        for i in 0..slots {
+            let g = &glyphs[i * step];
+            let sx = ((i % 16) * 4) as u8;
+            let sy = ((i / 16) * 4) as u8;
+            for (j, &g_row) in g.iter().take(4).enumerate() {
+                for k in 0..4usize {
+                    let bit = (g_row >> (7 - k)) & 1;
+                    ta.set_pixel(sx + k as u8, sy + j as u8, bit == 1)
+                        .expect("in range");
+                }
+            }
+        }
+        (glyphs, ta)
+    }
+
+    /// Real-font all-candidate verification (release profile): exact decode
+    /// of all 6953 glyphs for every candidate config, both in memory and
+    /// through the parser. Debug builds run the default config only
+    /// ([`trained_real_font_default_config`]) because the shared greedy
+    /// over patch sizes 3..7 costs ~30 s per config in debug.
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn trained_real_font_all_candidates() {
+        let (glyphs, ta) = real_font_with_donor_atlas();
+        for cfg in candidate_configs() {
+            let t0 = std::time::Instant::now();
+            let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("trained encode");
+            for (i, g) in glyphs.iter().enumerate() {
+                assert_eq!(
+                    f.decode(i),
+                    Some(*g),
+                    "real glyph {i} mismatch (cfg {})",
+                    cfg.label()
+                );
+            }
+            let f2 = PartsFont::from_bytes(&f.to_bytes())
+                .unwrap_or_else(|e| panic!("parse (cfg {}): {e}", cfg.label()));
+            for (i, g) in glyphs.iter().enumerate() {
+                assert_eq!(
+                    f2.decode(i),
+                    Some(*g),
+                    "real parsed glyph {i} (cfg {})",
+                    cfg.label()
+                );
+            }
+            let trained_raw =
+                PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg).expect("trained encode");
+            let st = trained_raw.stats();
+            println!(
+                "  real font trained {:<18} {} B (trained-before-floor {} B, floor {} B) atlas_windows {} primary_uses {} alias_uses {} [{:?}]",
+                cfg.label(),
+                f.encoded_size(),
+                trained_raw.encoded_size(),
+                f.encoded_size(),
+                st.atlas_windows,
+                st.atlas_primary_uses,
+                st.atlas_alias_uses,
+                t0.elapsed()
+            );
         }
     }
 }
