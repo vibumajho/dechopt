@@ -204,10 +204,11 @@ pub mod ids {
     pub const HUF7_ROW64: u8 = 18;
     pub const HUF7_SHARED: u8 = 19;
     pub const HUF7_BAND: u8 = 20;
+    pub const HUF7_BAND_TRANSPOSE: u8 = 21;
     /// First id available to further extensions; 8..=11 belong to the
-    /// predictive adapters, 12..=16 to the parts adapters, and 17..=20 to
-    /// the 7-bit-body Huffman variants.
-    pub const EXTENSION_BASE: u8 = 21;
+    /// predictive adapters, 12..=16 to the parts adapters, 17..=20 to the
+    /// 7-bit-body Huffman variants, and 21 to its transpose experiment.
+    pub const EXTENSION_BASE: u8 = 22;
 }
 
 /// The registry: every representation this experiment compares, in id order.
@@ -231,5 +232,6 @@ pub fn all_formats() -> Vec<Box<dyn GlyphFormat>> {
     all.push(Box::new(huffman::Huf7Row64));
     all.push(Box::new(huffman::Huf7Shared64));
     all.push(Box::new(huffman::Huf7Band64));
+    all.push(Box::new(huffman::Huf7Band64Transpose));
     all
 }

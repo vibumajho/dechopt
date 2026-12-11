@@ -81,6 +81,27 @@ impl Glyph {
     pub const fn bits(self) -> u64 {
         self.0
     }
+
+    /// The exact 8x8 transpose: `transposed().pixel(x, y) == pixel(y, x)`.
+    /// Rows become columns and columns become rows; a double transpose is
+    /// the identity, so this is a lossless bijection over all 64 pixels.
+    pub const fn transposed(self) -> Self {
+        let rows = self.to_bytes();
+        let mut out = [0u8; 8];
+        let mut y = 0;
+        while y < 8 {
+            let mut x = 0;
+            while x < 8 {
+                // T[row x][bit (7-y)] = self[row y][bit (7-x)]
+                if rows[y] & (0x80 >> x) != 0 {
+                    out[x] |= 0x80 >> y;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        Self::from_rows(out)
+    }
 }
 
 #[cfg(test)]
@@ -127,5 +148,57 @@ mod tests {
         let a = Glyph(1);
         let b = Glyph(2);
         assert!(a < b);
+    }
+
+    #[test]
+    fn transpose_corner_and_basis() {
+        // Corner: the diagonal is fixed point-wise.
+        assert_eq!(Glyph(1u64 << 63).transposed(), Glyph(1u64 << 63));
+        assert_eq!(Glyph(1).transposed(), Glyph(1));
+        // Basis: pixel (x, y) moves to (y, x).
+        let g = Glyph(1u64 << (63 - (5 * 8 + 2))); // pixel (x=2, y=5)
+        let t = g.transposed();
+        assert!(t.pixel(5, 2));
+        assert!(!t.pixel(2, 5));
+        assert_eq!(t.pixel(2, 5), g.pixel(5, 2));
+    }
+
+    #[test]
+    fn transpose_full_and_involutive() {
+        let full = Glyph::from_rows([0xFF; 8]);
+        assert_eq!(full.transposed(), full, "full board is symmetric");
+        // Double transpose is the identity for every single-pixel glyph.
+        for y in 0..8usize {
+            for x in 0..8usize {
+                let g = Glyph(1u64 << (63 - (y * 8 + x)));
+                assert_eq!(g.transposed().transposed(), g, "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn transpose_non_symmetric_glyph() {
+        // A diagonal stroke is transpose-invariant as a set.
+        let diag = Glyph::from_rows([0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01]);
+        assert_eq!(diag.transposed(), diag);
+        // A vertical bar is not: its transpose is the horizontal bar.
+        let bar = Glyph::from_rows([0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18]);
+        let t = bar.transposed();
+        assert_ne!(t, bar);
+        // Columns 3 and 4 were set in every row -> they become full rows.
+        assert_eq!(
+            t,
+            Glyph::from_rows([0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00])
+        );
+        // Pixel-level exactness on a genuinely asymmetric case + involution.
+        let a = Glyph::from_rows([0xF0, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let b = a.transposed();
+        assert_ne!(b, a);
+        for x in 0..8usize {
+            for y in 0..8usize {
+                assert_eq!(b.pixel(x, y), a.pixel(y, x), "({x},{y})");
+            }
+        }
+        assert_eq!(b.transposed(), a);
     }
 }

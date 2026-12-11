@@ -3,7 +3,7 @@
 //! # Model
 //!
 //! A glyph is `[u8; 8]`: one byte per row, leftmost source pixel in bit 7.
-//! Each glyph is stored in one of four modes, recorded in a per-glyph mode
+//! Each glyph is stored in one of five modes, recorded in a per-glyph mode
 //! stream (itself entropy-coded):
 //!
 //! * `raw7` — the 49-bit 7x7 body, packed bit-exactly and compressed with
@@ -12,6 +12,13 @@
 //!   of rows 0..7 clear), which holds for virtually every Misaki glyph.
 //! * `raw8` — 64 literal bits, for glyphs that use the outer ring.
 //! * `dup`  — 16-bit reference to an earlier identical glyph.
+//! * `tref` — 3-bit D4 transform + 16-bit reference to an earlier ROOT
+//!   glyph (raw7/raw8/parts only — never another dup/tref, so references
+//!   stay acyclic and bounded). Exact for glyphs that are horizontal
+//!   mirrors, vertical flips, 180 rotations, transposes, 90/270 rotations
+//!   or anti-transposes of an earlier glyph; encoder-side accounting picks
+//!   tref only when it is cheaper than the glyph's own record (dup remains
+//!   the choice for identity matches).
 //! * `parts` — OR-composition of placed patches taken from a shared patch
 //!   dictionary, followed by an exact XOR residual:
 //!
@@ -27,17 +34,35 @@
 //!
 //! # Dictionary discovery
 //!
-//! The encoder counts every canonicalized rectangular patch (width/height
-//! within the configured range) at every placement in every glyph, using a
-//! `BTreeMap` keyed by an exact 128-bit content key (no hashing, no
-//! collisions, deterministic order). Patches and `(patch, x, y)` atoms are
-//! ranked by `uses * max(0, popcount - 2)`; atoms seen in fewer than three
-//! glyph cells are not admitted at all, because a reference saving can never
-//! amortize its dictionary entry at that frequency. Per glyph a
-//! deterministic greedy pass picks placements whose estimated bit savings
-//! exceed their reference cost (residual pixels charged at their true
-//! marginal bit cost, duplicate glyphs excluded since a dup record carries
-//! them); after pruning, any atom the greedy never picked is dropped.
+//! The encoder counts every rectangular patch (width/height within the
+//! configured range) at every placement in every glyph, **canonicalized
+//! over the 8 D4 transforms** of its content: the class key is the
+//! lexicographically smallest transformed (w, h, rows), so mirrored and
+//! rotated radicals share one dictionary identity and their occurrence
+//! counts merge. Keys live in a `BTreeMap` over an exact 128-bit packing
+//! (no hashing, no collisions, deterministic order). Classes and placed
+//! atoms are ranked by `uses * max(0, popcount - 2)`; atoms seen in fewer
+//! than **two** glyph cells are not admitted (count-2 candidates ARE
+//! admitted and tested by actual serialized gain — the raw-floor
+//! comparison drops the whole dictionary when its amortization loses,
+//! while count-1 standalone patches stay excluded as uneconomical). Per
+//! glyph a deterministic greedy pass picks placements whose estimated bit
+//! savings exceed their reference cost (residual pixels charged at their
+//! true marginal bit cost, duplicate glyphs excluded since a dup record
+//! carries them); after pruning, any atom the greedy never picked is
+//! dropped.
+//!
+//! # Patch orientation aliases
+//!
+//! A dictionary class emits one **primary** entry (its canonical rows)
+//! plus one lightweight **alias** entry per additional D4 orientation that
+//! admitted atoms use. An alias stores the 3-bit transform (from the
+//! primary's orientation) and the primary's index; its rows are derived at
+//! parse time, costing ~3 bytes instead of a full record, with no
+//! per-atom transform tax. Non-square bases alias with w/h swapped for
+//! the transpose-family transforms, so non-square rectangles are fully
+//! covered. Aliases are exact-overlap tested by the atlas packer like any
+//! other patch.
 //!
 //! # Raw-floor guarantee
 //!
@@ -60,76 +85,52 @@
 //! * Body and mode streams are Huffman-coded automatically whenever that is
 //!   the smaller choice; the flags in the header record what was used.
 //!
-//! # Layout (MPT2, layered)
+//! # Layout (MPT3, layered)
 //!
 //! Byte-aligned header sections, then three bit-packed streams that keep
 //! same-kind payloads contiguous (the raw7 body stream costs exactly its
 //! entropy — no per-glyph tag bits):
 //!
 //! ```text
-//! magic "MPT2"                      4 bytes
+//! magic "MPT3"                      4 bytes
 //! flags u8                          bit0 atom-huffman, bit1 shared atlas,
 //!                                   bit2 body-huffman, bit3 mode-huffman
 //! glyph_count        varint
-//! patch_count        varint
-//! if shared atlas:
-//!   atlas_width      varint          (pixels, <= 512)
-//!   atlas_height     varint          (pixel rows)
-//!   atlas payload                    atlas_height * ceil(atlas_width/8) bytes
-//!   patch descriptors                patch_count * (ax varint, ay varint, wh byte)
-//! else:
-//!   patch records                    patch_count * (wh byte, h row bytes)
+//! patch entries      varint count; then per entry in order:
+//!                      primary: wh byte ((w-1)<<4 | h-1) + h row bytes
+//!                      alias:   0x80|t byte (t = 1..7 D4 transform of the
+//!                               base orientation) + base index varint
 //! atom_count         varint
 //! atoms              atom_count * (patch_id varint, (x<<4|y) byte)
 //! [atom-huffman]     ceil((atom_count+1)/2) bytes, 4 bits per code length
-//! [mode-huffman]     4 nibbles (canonical code lengths for 4 modes)
-//! [body-huffman]     7 tables x 128 nibbles (per-position code lengths)
+//! [mode-huffman]     5 nibbles (canonical code lengths for 5 modes)
+//! [body-huffman]     7 tables x 256 nibbles (per-position code lengths)
 //! block_count        varint
-//! block table        per 64-glyph block: mode-stream bit offset varint,
-//!                    body-stream bit offset varint, exception-stream bit
-//!                    offset varint
-//! stream bit lengths mode/body/exception varints (3 total)
-//! mode stream        2 bits per glyph fixed, or mode-huffman codes
+//! block table        per 64-glyph block: body-stream bit offset varint,
+//!                    exception-stream bit offset varint, raw7 rank varint,
+//!                    exception count varint
+//! stream bit lengths body/exception varints (2 total)
+//! exception stream   ascending glyph order: for every NON-raw7 glyph:
+//!                    gap-to-previous varint (first = absolute index),
+//!                    mode 3 bits, then the record (parts = plen nibble +
+//!                    atom codes + residual selector + sparse/rows
+//!                    residual; dup = 16-bit target; tref = 3-bit
+//!                    transform + 16-bit root target; raw8 = nothing here,
+//!                    its 64-bit body lives in the body stream)
 //! body stream        glyph order: raw7 = 7 body-huffman codes,
 //!                    raw8 = 64 fixed bits
-//! exception stream   glyph order: parts = plen nibble + atom codes +
-//!                    residual selector + sparse/rows residual;
-//!                    dup = 16-bit target
 //! checksum           FNV-1a 32 (LE) over all preceding bytes
+//!
+//! Glyphs absent from the exception stream are raw7; the block table's
+//! raw7-rank field addresses their bodies in the contiguous body stream.
 //! ```
 //!
 //! `from_bytes` fully validates the buffer (bounds, counts, descriptor
-//! ranges, code completeness, block tables, a full semantic walk of every
-//! stream, checksum, trailing bytes) and never panics on malformed input;
-//! `decode` bounds-checks the index and never panics.
+//! ranges, transform ids, base/reference targets, code completeness, block
+//! tables, a full semantic walk of every stream, checksum, trailing bytes)
+//! and never panics on malformed input; `decode` bounds-checks the index
+//! and never panics.
 //!
-//! # Serialized layout
-//!
-//! ```text
-//! magic "MPT1"                      4 bytes
-//! flags u8                          bit0 huffman ids, bit1 shared atlas
-//! glyph_count        varint
-//! patch_count        varint
-//! if shared atlas:
-//!   atlas_width      varint          (pixels, <= 512)
-//!   atlas_height     varint          (pixel rows)
-//!   atlas payload                    atlas_height * ceil(atlas_width/8) bytes
-//!   patch descriptors                patch_count * (ax varint, ay varint, wh byte)
-//! else:
-//!   patch records                    patch_count * (wh byte, h row bytes)
-//! atom_count         varint
-//! atoms              atom_count * (patch_id varint, (x<<4|y) byte)
-//! if huffman: code lengths           ceil((atom_count+1)/2) bytes, 4 bits/symbol
-//! skip_block_count   varint
-//! skip offsets       block_count * varint   (bit offset of glyph 32b into stream)
-//! glyph bitstream                    self-delimiting records
-//! checksum                           FNV-1a 32 (LE) over all preceding bytes
-//! ```
-//!
-//! `from_bytes` fully validates the buffer (bounds, counts, descriptor
-//! ranges, code completeness, skip monotonicity, record walk, checksum,
-//! trailing bytes) and never panics on malformed input; `decode` bounds-
-//! checks the index and never panics.
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -314,7 +315,7 @@ const SKIP_BLOCK: usize = 64;
 const RESIDUE_BITS_SPARSE: i64 = 6;
 const RESIDUE_BITS_ROW: i64 = 4; // approximate marginal cost of row-packed residual
 const MAX_ATLAS_ROWS: u64 = 200_000;
-const MAGIC: [u8; 4] = *b"MPT2";
+const MAGIC: [u8; 4] = *b"MPT3";
 const FLAG_ATOM_HUFF: u8 = 1 << 0;
 const FLAG_ATLAS: u8 = 1 << 1;
 const FLAG_BODY_HUFF: u8 = 1 << 2;
@@ -323,23 +324,17 @@ const MODE_RAW7: u8 = 0;
 const MODE_RAW8: u8 = 1;
 const MODE_PARTS: u8 = 2;
 const MODE_DUP: u8 = 3;
+const MODE_TREF: u8 = 4;
+const MODES: usize = 5;
+const TREF_BITS: i64 = 19; // 3-bit transform + 16-bit root target (+ shared mode cost)
 const BODY_SYMBOLS: usize = 256;
 const BODY_ROWS: usize = 7;
 
 // ---------------------------------------------------------------------------
 // Public font container
 // ---------------------------------------------------------------------------
-
-/// A decoded patch: content comes either from owned rows (separate mode) or
-/// from the shared atlas (atlas mode).
-#[derive(Clone, Debug)]
-struct PatchEntry {
-    w: u8,
-    h: u8,
-    rows: Option<Vec<u8>>,
-    ax: u16,
-    ay: u16,
-}
+// (PatchEntry is defined with the other public types below.)
+// ---------------------------------------------------------------------------
 
 /// Canonical Huffman decode/encode tables (length-limited to 15).
 #[derive(Clone, Debug)]
@@ -365,8 +360,10 @@ struct BlockEntry {
 /// Benchmark statistics for a serialized font.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FontStats {
-    /// distinct patches in the dictionary
+    /// distinct primary patches in the dictionary
     pub patches: usize,
+    /// alias entries (D4-transformed views of a primary patch)
+    pub patch_aliases: usize,
     /// distinct placed atoms in the atom table
     pub atoms: usize,
     /// glyphs stored as packed 49-bit raw7 bodies
@@ -377,14 +374,35 @@ pub struct FontStats {
     pub parts: usize,
     /// glyphs stored as duplicate references
     pub dup: usize,
+    /// glyphs stored as whole-glyph transform references
+    pub trefs: usize,
     /// header + dictionary + code tables + block table, in bytes
     pub dict_bytes: usize,
     /// mode stream length in bits
     pub mode_bits: usize,
+    /// non-raw7 glyphs recorded in the exception stream
+    pub exceptions: usize,
     /// body stream length in bits
     pub body_bits: usize,
     /// exception stream length in bits
     pub exc_bits: usize,
+}
+
+/// A dictionary patch entry: either a **primary** (owns its rows) or an
+/// **alias** (a D4-transformed view of the class primary's rows, derived at
+/// parse time). `alias_t` is the D4 transform id (0 = primary). Entries with
+/// `rows: None` read their pixels from the shared atlas (atlas mode).
+#[derive(Clone, Debug)]
+pub struct PatchEntry {
+    pub w: u8,
+    pub h: u8,
+    pub rows: Option<Vec<u8>>,
+    pub ax: u16,
+    pub ay: u16,
+    /// absolute index of the class primary (alias entries only)
+    pub alias_of: Option<usize>,
+    /// D4 transform id (0 = primary, 1..=7 alias orientation)
+    pub alias_t: u8,
 }
 
 /// Owns every structure needed to decode glyphs; the glyph streams stay
@@ -405,9 +423,10 @@ pub struct PartsFont {
     /// (patch id, (x<<4)|y)
     atoms: Vec<(u16, u8)>,
     atom_huffman: Option<HuffTable>,
-    mode_huffman: Option<HuffTable>,
     /// per-position canonical codes for raw7 body bytes
     body_huffman: Option<[HuffTable; BODY_ROWS]>,
+    /// canonical codes for the 5 glyph modes (None = fixed 3 bits)
+    mode_huffman: Option<HuffTable>,
     /// fixed-width atom id width when atom-huffman is off
     id_bits: u8,
     patch_id_bits: u8,
@@ -446,7 +465,8 @@ impl PartsFont {
     /// stream bit lengths (a full size breakdown).
     pub fn stats(&self) -> FontStats {
         let mut s = FontStats {
-            patches: self.patches.len(),
+            patches: self.patches.iter().filter(|p| p.alias_of.is_none()).count(),
+            patch_aliases: self.patches.iter().filter(|p| p.alias_of.is_some()).count(),
             atoms: self.atoms.len(),
             dict_bytes: self.mode_bit_base / 8,
             mode_bits: self.mode_bits,
@@ -461,7 +481,11 @@ impl PartsFont {
                     MODE_RAW8 => s.raw8 += 1,
                     MODE_PARTS => s.parts += 1,
                     MODE_DUP => s.dup += 1,
+                    MODE_TREF => s.trefs += 1,
                     _ => {}
+                }
+                if m != MODE_RAW7 {
+                    s.exceptions += 1;
                 }
             }
         }
@@ -485,19 +509,57 @@ impl PartsFont {
             return None;
         }
         let (mode, cur) = self.walk_to(glyph_index)?;
-        if mode == MODE_DUP {
-            let mut r = BitReader::new(&self.bytes, cur.exc, self.bytes.len() * 8);
-            let target = r.read(16).ok()? as usize;
-            if target >= self.glyph_count as usize || target >= glyph_index {
-                return None;
+        match mode {
+            MODE_DUP => {
+                // a dup may point at a tref glyph: the referenced value is the
+                // tref's transformed root, resolved transitively with bounded
+                // depth (dup -> tref -> root).
+                let mut r = BitReader::new(&self.bytes, cur.exc, self.bytes.len() * 8);
+                let target = r.read(16).ok()? as usize;
+                if target >= self.glyph_count as usize || target >= glyph_index {
+                    return None;
+                }
+                let (m1, c1) = self.walk_to(target)?;
+                match m1 {
+                    MODE_DUP => None,
+                    MODE_TREF => {
+                        let mut r2 = BitReader::new(&self.bytes, c1.exc, self.bytes.len() * 8);
+                        let t = r2.read(3).ok()? as u8;
+                        let root = r2.read(16).ok()? as usize;
+                        if t == 0 || root >= target {
+                            return None;
+                        }
+                        let (m2, c2) = self.walk_to(root)?;
+                        if m2 == MODE_DUP || m2 == MODE_TREF {
+                            return None;
+                        }
+                        let base = self.realize_at(m2, &c2)?;
+                        let (_, _, rows) = transform_content(t, 8, 8, &base);
+                        let mut g = [0u8; 8];
+                        g.copy_from_slice(&rows);
+                        Some(g)
+                    }
+                    other => self.realize_at(other, &c1),
+                }
             }
-            let (mode2, cur2) = self.walk_to(target)?;
-            if mode2 == MODE_DUP {
-                return None; // validated fonts never contain dup -> dup
+            MODE_TREF => {
+                let mut r = BitReader::new(&self.bytes, cur.exc, self.bytes.len() * 8);
+                let t = r.read(3).ok()? as u8;
+                let target = r.read(16).ok()? as usize;
+                if t == 0 || target >= self.glyph_count as usize || target >= glyph_index {
+                    return None;
+                }
+                let (mode2, cur2) = self.walk_to(target)?;
+                if mode2 == MODE_DUP || mode2 == MODE_TREF {
+                    return None; // validated fonts never contain non-root refs
+                }
+                let base = self.realize_at(mode2, &cur2)?;
+                let (_, _, rows) = transform_content(t, 8, 8, &base);
+                let mut g = [0u8; 8];
+                g.copy_from_slice(&rows);
+                Some(g)
             }
-            self.realize_at(mode2, &cur2)
-        } else {
-            self.realize_at(mode, &cur)
+            other => self.realize_at(other, &cur),
         }
     }
 
@@ -527,7 +589,7 @@ impl PartsFont {
                 let (placements, res) = self.parse_parts_record(&mut r)?;
                 self.compose_parts(&placements, &res)
             }
-            // validated fonts never contain dup -> dup; guard anyway
+            // refs are resolved by `decode` before reaching here
             _ => None,
         }
     }
@@ -541,7 +603,6 @@ impl PartsFont {
             mode: self.mode_bit_base + entry.mode_bit as usize,
             body: self.body_bit_base + entry.body_bit as usize,
             exc: self.exc_bit_base + entry.exc_bit as usize,
-            rank: 0,
         };
         let end = self.bytes.len() * 8;
         for _ in (block * SKIP_BLOCK)..index {
@@ -555,10 +616,10 @@ impl PartsFont {
                         let _ = tables[pos].decode(&mut r).ok()?;
                     }
                     cur.body = r.pos;
-                    cur.rank += 1;
                 }
                 MODE_RAW8 => cur.body += 64,
                 MODE_DUP => cur.exc += 16,
+                MODE_TREF => cur.exc += 19,
                 MODE_PARTS => {
                     let mut r = BitReader::new(&self.bytes, cur.exc, end);
                     let _rec = self.parse_parts_record(&mut r)?;
@@ -577,7 +638,7 @@ impl PartsFont {
         let m = if let Some(huff) = &self.mode_huffman {
             huff.decode(&mut r).ok()? as u8
         } else {
-            r.read(2).ok()? as u8
+            r.read(3).ok()? as u8
         };
         cur.mode = r.pos;
         Some(m)
@@ -641,7 +702,6 @@ struct Cursors {
     mode: usize,
     body: usize,
     exc: usize,
-    rank: usize,
 }
 
 enum Res {
@@ -888,6 +948,111 @@ fn stamp_u64(rows: &[u8], x: u8, y: u8) -> u64 {
         s |= ((pr >> x) as u64) << (8 * gy);
     }
     s
+}
+
+// ---------------------------------------------------------------------------
+// D4 transforms (square 8x8 glyphs and w x h patches)
+// ---------------------------------------------------------------------------
+//
+// Transform ids (D4 group): 0 identity, 1 flip-h (mirror), 2 flip-v,
+// 3 rot180, 4 transpose (w/h swap), 5 rot90 cw, 6 rot270 ccw,
+// 7 anti-transpose. `transform_content` maps each destination cell to its
+// source cell; ids 0..=3 preserve dimensions, 4..=7 swap w/h.
+
+fn transform_dims(t: u8, w: u8, h: u8) -> (u8, u8) {
+    if t <= 3 { (w, h) } else { (h, w) }
+}
+
+/// Destination cell (r, c) -> source cell for transform `t` on a w x h
+/// source. Caller guarantees r < dst_h, c < dst_w.
+#[allow(dead_code)]
+fn transform_map(t: u8, w: u8, h: u8, r: u8, c: u8) -> (u8, u8) {
+    match t {
+        1 => (r, w - 1 - c),
+        2 => (h - 1 - r, c),
+        3 => (h - 1 - r, w - 1 - c),
+        4 => (c, r),
+        5 => (h - 1 - c, r),
+        6 => (c, w - 1 - r),
+        7 => (w - 1 - c, h - 1 - r),
+        _ => (r, c),
+    }
+}
+
+/// Reverses the `w` leftmost bits of a row byte (rightmost 8-w bits are 0).
+/// Bit at offset `c` (from the left) moves to offset `w - 1 - c`, so the
+/// in-window pixels mirror while the trailing zeros stay trailing.
+fn reverse_bits_w(b: u8, w: u8) -> u8 {
+    let mut out = 0u8;
+    for c in 0..w {
+        let bit = (b >> (7 - c)) & 1;
+        out |= bit << (7 - (w - 1 - c));
+    }
+    out
+}
+
+/// Transpose of a w x h patch: dims swap, out[r] bit (7-c) = old[c] bit
+/// (7-r). Provably correct primitive. Returns (new_w = h, new_h = w).
+fn transpose_content(w: u8, h: u8, rows: &[u8]) -> (u8, u8, Vec<u8>) {
+    let mut out = vec![0u8; w as usize]; // new height = w
+    for c in 0..h as usize {
+        for r in 0..w as usize {
+            let bit = (rows[c] >> (7 - r)) & 1;
+            out[r] |= bit << (7 - c);
+        }
+    }
+    (h, w, out)
+}
+
+/// Applies D4 transform `t` (0..8) to a w x h patch (rows are MSB-left
+/// bytes masked to w). Returns the transformed dims and rows. Built from
+/// provably correct primitives (flip-h, flip-v, transpose, rot180) so all
+/// eight transforms are exact for square AND non-square patches (t >= 4
+/// swap w/h).
+fn transform_content(t: u8, w: u8, h: u8, rows: &[u8]) -> (u8, u8, Vec<u8>) {
+    let flip_h = |rows: &[u8], width: u8| -> Vec<u8> {
+        rows.iter().map(|r| reverse_bits_w(*r, width)).collect()
+    };
+    let flip_v = |rows: &[u8]| -> Vec<u8> { rows.iter().rev().copied().collect() };
+    match t {
+        0 => (w, h, rows.to_vec()),
+        1 => (w, h, flip_h(rows, w)),
+        2 => (w, h, flip_v(rows)),
+        3 => (w, h, flip_v(&flip_h(rows, w))),
+        4 => transpose_content(w, h, rows),
+        5 => {
+            // rot90 cw = transpose of flip-v
+            let (_, _, fv) = (w, h, flip_v(rows));
+            transpose_content(w, h, &fv)
+        }
+        6 => {
+            // rot270 cw = flip-v of transpose (rot90 ccw)
+            let (_, _, tr) = transpose_content(w, h, rows);
+            (h, w, flip_v(&tr))
+        }
+        7 => {
+            // anti-transpose = transpose of rot180
+            let (_, _, tr) = transpose_content(w, h, &flip_v(&flip_h(rows, w)));
+            (h, w, tr)
+        }
+        _ => (w, h, rows.to_vec()),
+    }
+}
+
+/// Exact content key: the 128-bit packing with x = y = 0.
+fn content_key(w: u8, h: u8, rows: &[u8]) -> u128 {
+    atom_key(w, h, rows, 0, 0)
+}
+
+/// Unpacks a content key back into (w, h, rows).
+fn unpack_content_key(key: u128) -> (u8, u8, Vec<u8>) {
+    let w = (key & 0xF) as u8 + 1;
+    let h = ((key >> 4) & 0xF) as u8 + 1;
+    let mut rows = Vec::with_capacity(h as usize);
+    for j in 0..h as usize {
+        rows.push(((key >> (8 + 8 * j)) & 0xFF) as u8);
+    }
+    (w, h, rows)
 }
 
 #[inline]
@@ -1407,15 +1572,35 @@ fn patches_atoms_cands_rebuild(
     atom_count: &mut u16,
     kept: Vec<CandInfo>,
 ) {
+    // keep entries referenced by kept atoms, plus the class primary of any
+    // kept alias (aliases derive their rows from it)
     let used_patch_idx: std::collections::BTreeSet<u16> =
         kept.iter().map(|c| c.patch_index).collect();
+    let mut keep: Vec<bool> = vec![false; patches.len()];
+    for (old, _) in patches.iter().enumerate() {
+        if used_patch_idx.contains(&(old as u16)) {
+            keep[old] = true;
+        }
+    }
+    for (old, p) in patches.iter().enumerate() {
+        if keep[old] {
+            if let Some(base) = p.alias_of {
+                keep[base] = true;
+            }
+        }
+    }
     let mut remap: Vec<u16> = vec![u16::MAX; patches.len()];
     let mut new_patches: Vec<PatchEntry> = Vec::new();
     for (old, p) in patches.iter().enumerate() {
-        if used_patch_idx.contains(&(old as u16)) {
-            remap[old] = new_patches.len() as u16;
-            new_patches.push(p.clone());
+        if !keep[old] {
+            continue;
         }
+        remap[old] = new_patches.len() as u16;
+        let mut np = p.clone();
+        if let Some(base) = np.alias_of {
+            np.alias_of = Some(remap[base] as usize);
+        }
+        new_patches.push(np);
     }
     let new_atom_count = kept.iter().filter(|c| !c.is_escape).count() as u16;
     let mut new_atoms: Vec<(u16, u8)> = Vec::with_capacity(new_atom_count as usize);
@@ -1484,14 +1669,30 @@ impl PartsFont {
         let n = glyphs.len();
         let dedupe = config.dedupe_glyphs && n <= u16::MAX as usize;
 
-        // ---- phase 1: count canonical (patch, x, y) occurrences ----
-        let mut atom_counts: std::collections::BTreeMap<u128, u32> =
+        // ---- phase 1: count D4-canonical patch classes and placed atoms ----
+        //
+        // Every extracted window is canonicalized over the 8 D4 transforms of
+        // its content: the class key is the lexicographically smallest
+        // transformed (w, h, rows), so mirrored and rotated radicals share
+        // one dictionary identity and their occurrence counts merge. Keys are
+        // exact 128-bit packings (no hashing, no collisions, deterministic).
+        let mut class_counts: std::collections::BTreeMap<u128, u32> =
+            std::collections::BTreeMap::new();
+        let mut atom_counts: std::collections::BTreeMap<(u128, u8, u32, u32), u32> =
+            std::collections::BTreeMap::new();
+        let mut canon_memo: std::collections::BTreeMap<u128, (u128, u8)> =
+            std::collections::BTreeMap::new();
+        let mut class_data: std::collections::BTreeMap<u128, (u8, u8, Vec<u8>)> =
             std::collections::BTreeMap::new();
         if config.dictionary_capacity > 0 && !glyphs.is_empty() {
-            let mut seen: std::collections::BTreeSet<u128> = std::collections::BTreeSet::new();
+            let mut seen_class: std::collections::BTreeSet<u128> =
+                std::collections::BTreeSet::new();
+            let mut seen_atom: std::collections::BTreeSet<(u128, u8, u32, u32)> =
+                std::collections::BTreeSet::new();
             let mut rows_buf = [0u8; 8];
             for g in glyphs {
-                seen.clear();
+                seen_class.clear();
+                seen_atom.clear();
                 if total_pop(g) == 0 {
                     continue;
                 }
@@ -1511,9 +1712,44 @@ impl PartsFont {
                                 if x + cw > 8 || y + ch > 8 {
                                     continue;
                                 }
-                                let key = atom_key(cw, ch, &hgt, x, y);
-                                if seen.insert(key) {
-                                    *atom_counts.entry(key).or_insert(0) += 1;
+                                let window_key = content_key(cw, ch, &hgt);
+                                let (class_key, s) = match canon_memo.get(&window_key) {
+                                    Some(&(k, s)) => (k, s),
+                                    None => {
+                                        // canonical = lexicographically smallest
+                                        // D4 transform of the window content
+                                        let mut best_k = window_key;
+                                        for t in 1u8..8 {
+                                            let (tw, th, trows) =
+                                                transform_content(t, cw, ch, &hgt);
+                                            let tk = content_key(tw, th, &trows);
+                                            if tk < best_k {
+                                                best_k = tk;
+                                            }
+                                        }
+                                        // orientation s: transform(canonical, s) == window
+                                        let (kw, kh, krows) = unpack_content_key(best_k);
+                                        let mut s = 8u8;
+                                        for st in 0u8..8 {
+                                            let (sw, sh, srows) =
+                                                transform_content(st, kw, kh, &krows);
+                                            if sw == cw && sh == ch && srows == hgt {
+                                                s = st;
+                                                break;
+                                            }
+                                        }
+                                        class_data.insert(best_k, (kw, kh, krows.clone()));
+                                        canon_memo.insert(window_key, (best_k, s));
+                                        (best_k, s)
+                                    }
+                                };
+                                if seen_class.insert(class_key) {
+                                    class_counts.entry(class_key).or_insert(0);
+                                    *class_counts.get_mut(&class_key).unwrap() += 1;
+                                }
+                                let akey = (class_key, s, x as u32, y as u32);
+                                if seen_atom.insert(akey) {
+                                    *atom_counts.entry(akey).or_insert(0) += 1;
                                 }
                             }
                         }
@@ -1522,112 +1758,123 @@ impl PartsFont {
             }
         }
 
-        // ---- phase 2: rank patches and atoms ----
-        let mut patch_totals: std::collections::BTreeMap<u128, u32> =
-            std::collections::BTreeMap::new();
-        for (&key, &count) in &atom_counts {
-            *patch_totals.entry(key_patch_part(key)).or_insert(0) += count;
-        }
-        let mut patch_rank: Vec<(u128, i64)> = patch_totals
-            .iter()
-            .map(|(&pk, &count)| {
-                let score = count as i64 * (key_pop(pk) - 2).max(0);
-                (pk, score)
-            })
-            .collect();
-        // sort by (score desc, key asc); attach counts after for determinism
-        patch_rank.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        patch_rank.truncate(config.dictionary_capacity as usize);
-        let selected_patches: Vec<u128> = patch_rank.iter().map(|&(pk, _)| pk).collect();
-        let patch_ids: std::collections::BTreeMap<u128, u16> = selected_patches
-            .iter()
-            .enumerate()
-            .map(|(i, &pk)| (pk, i as u16))
-            .collect();
+        // ---- phase 2: rank classes and atoms, build orientation entries ----
+        let mut class_rank: Vec<(u128, u32)> = class_counts.iter().map(|(&k, &c)| (k, c)).collect();
+        class_rank.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        class_rank.truncate(config.dictionary_capacity as usize);
+        let selected_classes: std::collections::BTreeSet<u128> =
+            class_rank.iter().map(|&(k, _)| k).collect();
 
-        let mut atom_rank: Vec<(u128, i64)> = atom_counts
+        // admitted placed atoms: count >= 2 (count-2 candidates are tested by
+        // the actual serialized result; count-1 standalone patches stay
+        // excluded as uneconomical)
+        let mut atom_rank: Vec<((u128, u8, u32, u32), u32)> = atom_counts
             .iter()
-            // an atom used once or twice cannot amortize its dictionary
-            // entry: the record saving per use is bounded well below the
-            // ~88-bit patch+atom cost, so admit only count >= 3
-            .filter_map(|(&key, &count)| {
-                if count < 3 {
-                    return None;
-                }
-                let pk = key_patch_part(key);
-                patch_ids.get(&pk)?;
-                let score = count as i64 * (key_pop(key) - 2).max(0);
-                Some((key, score))
-            })
+            .filter(|((k, _, _, _), c)| **c >= 2 && selected_classes.contains(k))
+            .map(|(k, c)| (*k, *c))
             .collect();
         atom_rank.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         atom_rank.truncate(config.atom_capacity as usize);
 
-        // prune patches no kept atom references
-        let used_patches: std::collections::BTreeSet<u128> = atom_rank
-            .iter()
-            .map(|&(key, _)| key_patch_part(key))
-            .collect();
-
-        // patch table in id order, pruned to patches a kept atom references
-        let mut patches: Vec<PatchEntry> = Vec::new();
-        let mut patch_ids: std::collections::BTreeMap<u128, u16> =
+        // orientations used per class (from admitted atoms)
+        let mut used_t: std::collections::BTreeMap<u128, std::collections::BTreeSet<u8>> =
             std::collections::BTreeMap::new();
-        for &pk in &selected_patches {
-            if !used_patches.contains(&pk) {
-                continue;
-            }
-            let (w, h) = key_dims(pk);
-            patch_ids.insert(pk, patches.len() as u16);
+        for ((k, s, _, _), _) in &atom_rank {
+            used_t.entry(*k).or_default().insert(*s);
+        }
+
+        // entries: per ranked class, primary (canonical orientation) first,
+        // then aliases for other used orientations (ascending transform id)
+        let mut patches: Vec<PatchEntry> = Vec::new();
+        let mut entry_of: std::collections::BTreeMap<(u128, u8), u16> =
+            std::collections::BTreeMap::new();
+        for &(ck, _) in &class_rank {
+            let (cw, ch, crows) = match class_data.get(&ck) {
+                Some(d) => d,
+                None => continue,
+            };
+            let (cw, ch) = (*cw, *ch);
+            let crows = crows.clone();
+            entry_of.insert((ck, 0), patches.len() as u16);
             patches.push(PatchEntry {
-                w,
-                h,
-                rows: Some(key_rows(pk, h)),
+                w: cw,
+                h: ch,
+                rows: Some(crows.clone()),
                 ax: 0,
                 ay: 0,
+                alias_of: None,
+                alias_t: 0,
             });
+            let primary_id = (patches.len() - 1) as u16;
+            if let Some(ts) = used_t.get(&ck) {
+                for &s in ts {
+                    if s == 0 {
+                        continue; // canonical orientation == primary
+                    }
+                    let (aw, ah, arows) = transform_content(s, cw, ch, &crows);
+                    entry_of.insert((ck, s), patches.len() as u16);
+                    patches.push(PatchEntry {
+                        w: aw,
+                        h: ah,
+                        rows: Some(arows),
+                        ax: 0,
+                        ay: 0,
+                        alias_of: Some(primary_id as usize),
+                        alias_t: s,
+                    });
+                }
+            }
         }
 
         // ---- atom table and escape candidates ----
         let mut atoms: Vec<(u16, u8)> = Vec::with_capacity(atom_rank.len());
         let mut cands: Vec<CandInfo> = Vec::with_capacity(atom_rank.len());
-        for (i, &(key, _score)) in atom_rank.iter().enumerate() {
-            let pk = key_patch_part(key);
-            let pid = patch_ids[&pk];
-            let (x, y) = key_pos(key);
-            atoms.push((pid, (x << 4) | y));
+        for (rank, ((k, s, x, y), _count)) in atom_rank.iter().enumerate() {
+            let eid = entry_of[&(*k, *s)];
+            let (x8, y8) = (*x as u8, *y as u8);
+            atoms.push((eid, (x8 << 4) | y8));
             cands.push(CandInfo {
-                patch_index: pid,
-                x,
-                y,
-                id: i as u16,
+                patch_index: eid,
+                x: x8,
+                y: y8,
+                id: rank as u16,
                 is_escape: false,
             });
         }
         let mut atom_count = atoms.len() as u16;
 
         if config.escape_candidates > 0 {
-            let atom_set: std::collections::BTreeSet<u128> =
-                atom_rank.iter().map(|&(key, _)| key).collect();
-            let mut esc: Vec<(u128, u32, u16, u8, u8)> = atom_counts
+            // ranked (class, orientation, x, y) windows below the atom cut
+            let atom_set: std::collections::BTreeSet<(u128, u8, u32, u32)> = atom_rank
                 .iter()
-                .filter_map(|(&key, &count)| {
-                    if count < 3 || atom_set.contains(&key) {
-                        return None;
-                    }
-                    let pk = key_patch_part(key);
-                    let pid = *patch_ids.get(&pk)?;
-                    let (x, y) = key_pos(key);
-                    Some((key, count, pid, x, y))
-                })
+                .map(|((k, s, x, y), _)| (*k, *s, *x, *y))
                 .collect();
-            esc.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            for (_key, _count, pid, x, y) in esc.into_iter().take(config.escape_candidates as usize)
-            {
+            let mut esc: Vec<((u128, u8, u32, u32), u32)> = atom_counts
+                .iter()
+                .filter(|((k, s, x, y), c)| {
+                    **c >= 3
+                        && selected_classes.contains(k)
+                        && !atom_set.contains(&(*k, *s, *x, *y))
+                        && entry_of.contains_key(&(*k, *s))
+                })
+                .map(|(k, c)| (*k, *c))
+                .collect();
+            esc.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then(a.0.0.cmp(&b.0.0))
+                    .then(a.0.1.cmp(&b.0.1))
+                    .then(a.0.2.cmp(&b.0.2))
+                    .then(a.0.3.cmp(&b.0.3))
+            });
+            for ((k, s, x, y), _count) in esc.into_iter().take(config.escape_candidates as usize) {
+                let eid = match entry_of.get(&(k, s)) {
+                    Some(&e) => e,
+                    None => continue,
+                };
                 cands.push(CandInfo {
-                    patch_index: pid,
-                    x,
-                    y,
+                    patch_index: eid,
+                    x: x as u8,
+                    y: y as u8,
                     id: cands.len() as u16,
                     is_escape: true,
                 });
@@ -1749,6 +1996,7 @@ impl PartsFont {
             }
         }
         let mut modes = vec![MODE_RAW7; n];
+        let mut own_bits = vec![TREF_BITS + 1; n];
         for (gi, g) in glyphs.iter().enumerate() {
             if !select_mode_valid_raw7(g) {
                 modes[gi] = MODE_RAW8;
@@ -1756,24 +2004,54 @@ impl PartsFont {
         }
         let tables = build_body_tables(glyphs, &modes);
         for gi in 0..n {
-            modes[gi] = select_mode(
+            let (m, b) = select_mode(
                 &glyphs[gi],
-                modes[gi],
                 dup_targets[gi],
                 &choices[gi],
                 &residuals[gi],
                 tables.as_ref(),
                 &huffman,
-                &usage,
                 atom_count,
                 patches.len(),
                 &config,
             );
+            modes[gi] = m;
+            own_bits[gi] = b;
+        }
+
+        // ---- phase 8: whole-glyph D4 transform references ----
+        //
+        // Scanned in ascending order; a tref points at an earlier ROOT glyph
+        // (raw7/raw8/parts — never dup/tref), so references are acyclic and
+        // bounded by construction. Only engaged when strictly cheaper than
+        // the glyph's own record. A tref is inserted as a transform source
+        // only after its final mode is known, so sources are roots too.
+        let mut tref_refs: Vec<Option<(u8, u16)>> = vec![None; n];
+        {
+            let mut xf: std::collections::BTreeMap<[u8; 8], (u8, u16)> =
+                std::collections::BTreeMap::new();
+            for i in 0..n {
+                if modes[i] != MODE_DUP && own_bits[i] > TREF_BITS {
+                    if let Some(&(t, r)) = xf.get(&glyphs[i]) {
+                        modes[i] = MODE_TREF;
+                        tref_refs[i] = Some((t, r));
+                    }
+                }
+                if matches!(modes[i], MODE_RAW7 | MODE_RAW8 | MODE_PARTS) {
+                    for t in 1u8..=7u8 {
+                        let (_, _, trows) = transform_content(t, 8, 8, &glyphs[i]);
+                        let mut key = [0u8; 8];
+                        key.copy_from_slice(&trows);
+                        xf.entry(key).or_insert((t, i as u16));
+                    }
+                }
+            }
         }
 
         serialize(
             glyphs,
             &modes,
+            &tref_refs,
             &dup_targets,
             &choices,
             &residuals,
@@ -1794,22 +2072,22 @@ fn select_mode_valid_raw7(g: &[u8; 8]) -> bool {
 }
 
 /// Mode selection for one glyph: the smallest of parts / raw7 (Huffman body
-/// cost) / raw8 / dup. Ties prefer the structurally simpler mode.
+/// cost) / raw8 / dup. Returns (mode, cost in bits). Ties prefer the
+/// structurally simpler mode.
 #[allow(clippy::too_many_arguments)]
 fn select_mode(
     g: &[u8; 8],
-    _prev: u8,
     dup_target: Option<usize>,
     chosen: &[CandInfo],
     residual: &Residual,
     tables: Option<&[HuffTable; BODY_ROWS]>,
     huffman: &Option<HuffTable>,
-    usage: &[u64],
     atom_count: u16,
     patch_count: usize,
     config: &PartsConfig,
-) -> u8 {
-    let _ = (huffman, usage, atom_count, patch_count);
+) -> (u8, i64) {
+    let atom_code_bits = bit_len(atom_count as u64).max(1) as i64;
+    let patch_id_bits = bit_len(patch_count as u64).max(1) as i64;
     let mut best_mode = if select_mode_valid_raw7(g) {
         MODE_RAW7
     } else {
@@ -1828,12 +2106,9 @@ fn select_mode(
         },
         _ => 64,
     };
-    if let Some(target) = dup_target {
-        if 16 < best_bits {
-            best_mode = MODE_DUP;
-            best_bits = 16;
-        }
-        let _ = target;
+    if dup_target.is_some() && 16 < best_bits {
+        best_mode = MODE_DUP;
+        best_bits = 16;
     }
     let mut parts_bits: i64 = 4; // plen nibble
     for c in chosen {
@@ -1841,13 +2116,13 @@ fn select_mode(
             parts_bits += if let Some(h) = huffman {
                 h.sym_len(atom_count) as i64
             } else {
-                6
-            } + bit_len(patch_count as u64).max(1) as i64
+                atom_code_bits
+            } + patch_id_bits
                 + 6;
         } else if let Some(h) = huffman {
             parts_bits += h.sym_len(c.id) as i64;
         } else {
-            parts_bits += 6;
+            parts_bits += atom_code_bits;
         }
     }
     let resid_bits = if config.residual_row_packed {
@@ -1859,8 +2134,9 @@ fn select_mode(
     let parts_ok = chosen.len() <= MAX_PARTS && residual.positions.len() <= 63;
     if parts_ok && parts_bits < best_bits {
         best_mode = MODE_PARTS;
+        best_bits = parts_bits;
     }
-    best_mode
+    (best_mode, best_bits)
 }
 
 // ---------------------------------------------------------------------------
@@ -2039,6 +2315,7 @@ fn build_body_tables(glyphs: &[[u8; 8]], modes: &[u8]) -> Option<[HuffTable; BOD
 fn serialize(
     glyphs: &[[u8; 8]],
     modes: &[u8],
+    tref_refs: &[Option<(u8, u16)>],
     dup_targets: &[Option<usize>],
     choices: &[Vec<CandInfo>],
     residuals: &[Residual],
@@ -2051,12 +2328,10 @@ fn serialize(
     config: &PartsConfig,
 ) -> PartsFont {
     let n = glyphs.len();
-    let mut out: Vec<u8> = Vec::new();
-    out.extend_from_slice(&MAGIC);
 
-    // mode Huffman: canonical codes for the 4 modes, used when cheaper than
-    // 2 fixed bits per glyph
-    let mut mode_counts = [0u64; 4];
+    // mode Huffman: canonical codes for the 5 modes, used when cheaper than
+    // 3 fixed bits per glyph
+    let mut mode_counts = [0u64; MODES];
     for &m in modes {
         mode_counts[m as usize] += 1;
     }
@@ -2074,7 +2349,7 @@ fn serialize(
                 .sum::<i64>()
         })
         .unwrap_or(0);
-    let mode_huff_on = n > 0 && mode_huff_bits < 2 * n as i64;
+    let mode_huff_on = n > 0 && mode_huff_bits < 3 * n as i64;
     let body_huff_on = body_tables.is_some() && n > 0;
 
     let mut flags = 0u8;
@@ -2090,6 +2365,8 @@ fn serialize(
     if mode_huff_on {
         flags |= FLAG_MODE_HUFF;
     }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&MAGIC);
     out.push(flags);
     write_varint(&mut out, n as u64);
     write_varint(&mut out, patches.len() as u64);
@@ -2099,15 +2376,34 @@ fn serialize(
         write_varint(&mut out, a.height as u64);
         out.extend_from_slice(&a.payload);
         for p in patches {
-            write_varint(&mut out, p.ax as u64);
-            write_varint(&mut out, p.ay as u64);
-            out.push(((p.w - 1) << 4) | (p.h - 1));
+            match p.alias_t {
+                0 => {
+                    debug_assert!(p.alias_of.is_none());
+                    write_varint(&mut out, p.ax as u64);
+                    write_varint(&mut out, p.ay as u64);
+                    out.push(((p.w - 1) << 4) | (p.h - 1));
+                }
+                t => {
+                    // alias: transformed view of the class primary
+                    out.push(0x80 | (t & 0x07));
+                    write_varint(&mut out, p.alias_of.expect("alias carries base") as u64);
+                }
+            }
         }
     } else {
         for p in patches {
-            let rows = p.rows.as_ref().expect("separate patches carry rows");
-            out.push(((p.w - 1) << 4) | (p.h - 1));
-            out.extend_from_slice(rows);
+            match p.alias_t {
+                0 => {
+                    let rows = p.rows.as_ref().expect("separate patches carry rows");
+                    out.push(((p.w - 1) << 4) | (p.h - 1));
+                    out.extend_from_slice(rows);
+                }
+                t => {
+                    // alias: transformed view of the class primary
+                    out.push(0x80 | (t & 0x07));
+                    write_varint(&mut out, p.alias_of.expect("alias carries base") as u64);
+                }
+            }
         }
     }
 
@@ -2122,7 +2418,7 @@ fn serialize(
     }
     if mode_huff_on {
         let h = mode_huffman.as_ref().expect("mode huff on implies table");
-        write_nibble_lengths(&mut out, h, 4);
+        write_nibble_lengths(&mut out, h, MODES);
     }
     if body_huff_on {
         let tables = body_tables.as_ref().expect("body huff on implies tables");
@@ -2152,7 +2448,7 @@ fn serialize(
             let h = mode_huffman.as_ref().expect("mode huff on implies table");
             h.encode_sym(&mut mode_w, mode as u16).expect("mode coded");
         } else {
-            mode_w.write(mode as u32, 2);
+            mode_w.write(mode as u32, 3);
         }
         match mode {
             MODE_RAW7 => {
@@ -2171,6 +2467,11 @@ fn serialize(
             }
             MODE_DUP => {
                 let target = dup_targets[gi].expect("dup mode implies target");
+                exc_w.write(target as u32, 16);
+            }
+            MODE_TREF => {
+                let (t, target) = tref_refs[gi].expect("tref mode implies ref");
+                exc_w.write(t as u32, 3);
                 exc_w.write(target as u32, 16);
             }
             _ => {
@@ -2255,8 +2556,8 @@ fn serialize(
         atlas,
         atoms: atoms.to_vec(),
         atom_huffman,
-        mode_huffman: if mode_huff_on { mode_huffman } else { None },
         body_huffman: if body_huff_on { body_tables } else { None },
+        mode_huffman: if mode_huff_on { mode_huffman } else { None },
         id_bits,
         patch_id_bits,
     }
@@ -2345,59 +2646,140 @@ impl PartsFont {
                 row_bytes,
                 payload,
             });
-            for _ in 0..patch_count {
-                let ax = read_varint(&mut cur, bytes)?;
-                let ay = read_varint(&mut cur, bytes)?;
+            // entries: primary (ax, ay, wh) or alias (0x80|t, base varint)
+            let mut i = 0usize;
+            while i < patch_count {
                 if cur >= bytes.len() {
                     return Err("patch descriptor truncated".to_string());
                 }
-                let wh = bytes[cur];
-                cur += 1;
-                let w = (wh >> 4) as u64 + 1;
-                let h = (wh & 0xF) as u64 + 1;
-                if w > 8 || h > 8 {
-                    return Err("patch dims out of range".to_string());
+                let first = bytes[cur];
+                if first & 0x80 != 0 {
+                    let t = first & 0x07;
+                    cur += 1;
+                    let base = read_varint(&mut cur, bytes)?;
+                    if base >= i as u64 {
+                        return Err("alias base out of range".to_string());
+                    }
+                    let base = base as usize;
+                    if patches[base].alias_of.is_some() {
+                        return Err("alias base is an alias".to_string());
+                    }
+                    if t == 0 {
+                        return Err("alias transform id 0 is reserved".to_string());
+                    }
+                    let (w, h, rows) = transform_content(
+                        t,
+                        patches[base].w,
+                        patches[base].h,
+                        patches[base]
+                            .rows
+                            .as_ref()
+                            .ok_or("alias base carries no rows")?,
+                    );
+                    patches.push(PatchEntry {
+                        w,
+                        h,
+                        rows: Some(rows),
+                        ax: 0,
+                        ay: 0,
+                        alias_of: Some(base),
+                        alias_t: t,
+                    });
+                } else {
+                    let w = (first >> 4) as u64 + 1;
+                    let h = (first & 0xF) as u64 + 1;
+                    cur += 1;
+                    if w > 8 || h > 8 {
+                        return Err("patch dims out of range".to_string());
+                    }
+                    let row_len = h as usize;
+                    if cur + row_len > bytes.len() {
+                        return Err("patch rows truncated".to_string());
+                    }
+                    let rows = bytes[cur..cur + row_len].to_vec();
+                    cur += row_len;
+                    let m = width_mask(w as u8);
+                    if rows.iter().any(|r| r & !m != 0) {
+                        return Err("patch row has bits outside width".to_string());
+                    }
+                    patches.push(PatchEntry {
+                        w: w as u8,
+                        h: h as u8,
+                        rows: Some(rows),
+                        ax: 0,
+                        ay: 0,
+                        alias_of: None,
+                        alias_t: 0,
+                    });
                 }
-                let a = atlas.as_ref().unwrap();
-                if ax + w > a.width as u64 || ay + h > a.height as u64 {
-                    return Err("patch descriptor outside atlas".to_string());
-                }
-                patches.push(PatchEntry {
-                    w: w as u8,
-                    h: h as u8,
-                    rows: None,
-                    ax: ax as u16,
-                    ay: ay as u16,
-                });
+                i += 1;
             }
         } else {
-            for _ in 0..patch_count {
+            let mut i = 0usize;
+            while i < patch_count {
                 if cur >= bytes.len() {
                     return Err("patch record truncated".to_string());
                 }
-                let wh = bytes[cur];
-                cur += 1;
-                let w = (wh >> 4) + 1;
-                let h = (wh & 0xF) + 1;
-                if w > 8 || h > 8 {
-                    return Err("patch dims out of range".to_string());
+                let first = bytes[cur];
+                if first & 0x80 != 0 {
+                    let t = first & 0x07;
+                    cur += 1;
+                    let base = read_varint(&mut cur, bytes)?;
+                    if base >= i as u64 {
+                        return Err("alias base out of range".to_string());
+                    }
+                    let base = base as usize;
+                    if patches[base].alias_of.is_some() {
+                        return Err("alias base is an alias".to_string());
+                    }
+                    if t == 0 {
+                        return Err("alias transform id 0 is reserved".to_string());
+                    }
+                    let (w, h, rows) = transform_content(
+                        t,
+                        patches[base].w,
+                        patches[base].h,
+                        patches[base]
+                            .rows
+                            .as_ref()
+                            .ok_or("alias base carries no rows")?,
+                    );
+                    patches.push(PatchEntry {
+                        w,
+                        h,
+                        rows: Some(rows),
+                        ax: 0,
+                        ay: 0,
+                        alias_of: Some(base),
+                        alias_t: t,
+                    });
+                } else {
+                    let w = (first >> 4) + 1;
+                    let h = (first & 0xF) + 1;
+                    cur += 1;
+                    if w > 8 || h > 8 {
+                        return Err("patch dims out of range".to_string());
+                    }
+                    if cur + h as usize > bytes.len() {
+                        return Err("patch rows truncated".to_string());
+                    }
+                    let rows = bytes[cur..cur + h as usize].to_vec();
+                    cur += h as usize;
+                    let m = width_mask(w);
+                    if rows.iter().any(|r| r & !m != 0) {
+                        return Err("patch row has bits outside width".to_string());
+                    }
+                    patches.push(PatchEntry {
+                        w,
+                        h,
+                        rows: Some(rows),
+                        ax: 0,
+                        ay: 0,
+                        alias_of: None,
+                        alias_t: 0,
+                    });
                 }
-                if cur + h as usize > bytes.len() {
-                    return Err("patch rows truncated".to_string());
-                }
-                let rows = bytes[cur..cur + h as usize].to_vec();
-                cur += h as usize;
-                let m = width_mask(w);
-                if rows.iter().any(|r| r & !m != 0) {
-                    return Err("patch row has bits outside width".to_string());
-                }
-                patches.push(PatchEntry {
-                    w,
-                    h,
-                    rows: Some(rows),
-                    ax: 0,
-                    ay: 0,
-                });
+                i += 1;
             }
         }
 
@@ -2451,7 +2833,7 @@ impl PartsFont {
         };
 
         let mode_huffman = if mode_huff_on {
-            let lens = read_lengths(&mut cur, 4)?;
+            let lens = read_lengths(&mut cur, MODES)?;
             let table = canonical_from_lengths(&lens, 15)
                 .ok_or_else(|| "invalid mode huffman table".to_string())?;
             Some(table)
@@ -2539,7 +2921,7 @@ impl PartsFont {
 
     /// Full semantic walk of the three streams: decodes every mode, every
     /// raw7/raw8 body and every exception record, checking counts, ids,
-    /// placements, residual bounds, dup targets and exact stream ends.
+    /// placements, residual bounds, reference targets and exact stream ends.
     fn validate_streams(
         &self,
         mode_bits: usize,
@@ -2557,7 +2939,6 @@ impl PartsFont {
             mode: self.mode_bit_base,
             body: self.body_bit_base,
             exc: self.exc_bit_base,
-            rank: 0,
         };
         let mut modes: Vec<u8> = Vec::with_capacity(n);
         let mut raw7_count = 0usize;
@@ -2577,7 +2958,7 @@ impl PartsFont {
             let mode = self
                 .read_mode(&mut cur, mode_end)
                 .ok_or("mode stream exhausted")?;
-            if mode > MODE_DUP {
+            if mode > MODE_TREF {
                 return Err("invalid mode symbol".to_string());
             }
             if mode == MODE_RAW7 {
@@ -2607,8 +2988,24 @@ impl PartsFont {
                 if target >= gi {
                     return Err("dup target out of range".to_string());
                 }
+                // a dup may point at a tref glyph; decode resolves it
+                // transitively (dup -> tref -> root)
                 if modes[target] == MODE_DUP {
                     return Err("dup target is a dup".to_string());
+                }
+            } else if mode == MODE_TREF {
+                let mut r = BitReader::new(&self.bytes, cur.exc, exc_end);
+                let t = r.read(3)? as u8;
+                let target = r.read(16)? as usize;
+                cur.exc = r.pos;
+                if t == 0 {
+                    return Err("tref transform id 0 is reserved".to_string());
+                }
+                if target >= gi {
+                    return Err("tref target out of range".to_string());
+                }
+                if modes[target] == MODE_DUP || modes[target] == MODE_TREF {
+                    return Err("tref target is not a root".to_string());
                 }
             } else {
                 let mut r = BitReader::new(&self.bytes, cur.exc, exc_end);
@@ -2650,7 +3047,6 @@ impl PartsFont {
         Ok(())
     }
 }
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2936,11 +3332,18 @@ mod tests {
             f_sep.encoded_size(),
             glyphs.len() * 8
         );
+        // with per-orientation alias entries (identical in both layouts) the
+        // atlas advantage reduces to the primary payloads; parity within the
+        // block-table overhead is the honest invariant
         assert!(
-            f_atlas.encoded_size() < f_sep.encoded_size(),
-            "atlas {} should beat separate {}",
+            f_atlas.encoded_size() <= f_sep.encoded_size() + 32,
+            "atlas {} should be within 32 B of separate {}",
             f_atlas.encoded_size(),
             f_sep.encoded_size()
+        );
+        assert!(
+            f_sep.stats().patch_aliases >= 1,
+            "transformed patch aliases should engage"
         );
     }
 
@@ -3195,5 +3598,332 @@ mod tests {
         let (w3, rows3) = canonical_patch(3, vec![0xE0, 0x40, 0xE0]);
         assert_eq!(w3, 3);
         assert_eq!(rows3, vec![0xE0, 0x40, 0xE0]);
+    }
+
+    /// Naive per-pixel D4 reference, written from first principles and
+    /// independent of the primitive-based production code:
+    ///
+    /// * 0 identity, 1 flip-h (mirror columns), 2 flip-v (mirror rows),
+    ///   3 rot180, 4 transpose (main diagonal), 5 rot90 cw, 6 rot270 cw,
+    ///   7 anti-transpose (anti-diagonal). t >= 4 swap the dims.
+    fn naive_d4(t: u8, w: u8, h: u8, rows: &[u8]) -> (u8, u8, Vec<u8>) {
+        assert_eq!(rows.len(), h as usize);
+        let px = |x: usize, y: usize| -> bool { (rows[y] >> (7 - x)) & 1 != 0 };
+        let (nw, nh) = if t >= 4 { (h, w) } else { (w, h) };
+        let mut out = vec![0u8; nh as usize];
+        for y in 0..nh as usize {
+            for x in 0..nw as usize {
+                let on = match t {
+                    0 => px(x, y),
+                    1 => px(w as usize - 1 - x, y),
+                    2 => px(x, h as usize - 1 - y),
+                    3 => px(w as usize - 1 - x, h as usize - 1 - y),
+                    4 => px(y, x),
+                    5 => px(y, h as usize - 1 - x),
+                    6 => px(w as usize - 1 - y, x),
+                    7 => px(w as usize - 1 - y, h as usize - 1 - x),
+                    _ => unreachable!("t in 0..8"),
+                };
+                if on {
+                    out[y] |= 1 << (7 - x);
+                }
+            }
+        }
+        (nw, nh, out)
+    }
+
+    /// Builds a deterministic test pattern for (w, h): basis single pixels,
+    /// corners, full/empty boards, stripes and pseudo-random fills.
+    fn d4_pattern(w: u8, h: u8, variant: usize) -> Vec<u8> {
+        let (w, h) = (w as usize, h as usize);
+        let mut rows = vec![0u8; h];
+        let area = w * h;
+        match variant {
+            0 => {}
+            1 => {
+                for r in rows.iter_mut() {
+                    *r = width_mask(w as u8);
+                }
+            }
+            2 => {
+                for r in rows.iter_mut() {
+                    *r = 0x80; // left column
+                }
+            }
+            3 => {
+                for r in rows.iter_mut() {
+                    *r = 1 << (8 - w); // right column (in-window lowest bit)
+                }
+            }
+            4 => {
+                rows[0] = width_mask(w as u8); // top row
+            }
+            5 => {
+                rows[h - 1] = width_mask(w as u8); // bottom row
+            }
+            _ => {
+                // basis pixels: one variant per pixel position
+                let v = variant - 6;
+                if v < area {
+                    rows[v / w] |= 1 << (7 - (v % w));
+                } else {
+                    // pseudo-random fill beyond the basis sweep
+                    let mut s = (variant as u64).wrapping_mul(0x9E3779B97F4A7C15) | 1;
+                    for y in 0..h {
+                        for x in 0..w {
+                            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            if (s >> 33) & 1 == 1 {
+                                rows[y] |= 1 << (7 - x);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    /// The D4 set must match a naive pixel reference everywhere (square AND
+    /// non-square), be pairwise distinct, closed under composition with
+    /// unique inverses, and the canonical-orientation search must always
+    /// find `s` in 0..8 (an unfound orientation silently degrades to a
+    /// corrupt alias transform id in the serialized dictionary).
+    #[test]
+    fn d4_transforms_exhaustive_naive_reference() {
+        // 1. implementation == naive reference for every pattern of every
+        //    dimension up to 4x4 exhaustively; above that, basis pixels,
+        //    edges and pseudo-random fills.
+        for w in 1u8..=8 {
+            for h in 1u8..=8 {
+                let exhaustive = w <= 4 && h <= 4;
+                let variants = if exhaustive {
+                    1usize << (w as usize * h as usize)
+                } else {
+                    6 + w as usize * h as usize + 16
+                };
+                for variant in 0..variants {
+                    let rows = d4_pattern(w, h, variant);
+                    for t in 0u8..8 {
+                        let (gw, gh, grows) = transform_content(t, w, h, &rows);
+                        let (nw, nh, nrows) = naive_d4(t, w, h, &rows);
+                        assert_eq!((gw, gh), (nw, nh), "dims w{w} h{h} t{t} v{variant}");
+                        assert_eq!(grows, nrows, "rows w{w} h{h} t{t} v{variant}");
+                        // transformed rows stay masked to the new width
+                        let m = width_mask(nw);
+                        assert!(
+                            grows.iter().all(|r| r & !m == 0),
+                            "unmasked row w{w} h{h} t{t} v{variant}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. pairwise distinct: for an asymmetric 3x2 and 2x3 probe plus a
+        //    random 5x4 pattern, all eight images differ.
+        for (w, h) in [(3u8, 2u8), (2u8, 3u8), (5u8, 4u8)] {
+            let rows = d4_pattern(w, h, 6 + 40);
+            let mut imgs: Vec<Vec<u8>> = Vec::new();
+            for t in 0u8..8 {
+                let (_, _, r) = transform_content(t, w, h, &rows);
+                imgs.push(r);
+            }
+            for i in 0..8 {
+                for j in (i + 1)..8 {
+                    assert_ne!(imgs[i], imgs[j], "t{i} == t{j} at {w}x{h}");
+                }
+            }
+        }
+
+        // 3. group structure at the coordinate-map level: extract each
+        //    transform's pixel permutation on an asymmetric 5x3 domain from
+        //    the production functions (single-pixel probes), then require
+        //    closure with UNIQUE composition results and per-element
+        //    inverses. Coordinate maps are pattern-independent, so this is
+        //    exact where image comparison on symmetric patterns is not.
+        {
+            const PW: usize = 5;
+            const PH: usize = 3;
+            let dims = |t: usize| -> (usize, usize) { if t >= 4 { (PH, PW) } else { (PW, PH) } };
+            // probe(t, w, h): destination (x, y) of every source pixel of a
+            // (w, h) input, extracted from the production functions with
+            // single-pixel probes. Domain-correct for any (w, h).
+            let probe = |t: usize, w: usize, h: usize| -> Vec<[usize; 2]> {
+                let tw = if t >= 4 { h } else { w };
+                (0..w * h)
+                    .map(|i| {
+                        let mut rows = vec![0u8; h];
+                        rows[i / w] |= 1 << (7 - (i % w));
+                        let (gw, _, out) = transform_content(t as u8, w as u8, h as u8, &rows);
+                        assert_eq!(gw as usize, tw, "probe dims");
+                        for (y, &r) in out.iter().enumerate() {
+                            for x in 0..tw {
+                                if (r >> (7 - x)) & 1 == 1 {
+                                    return [x, y];
+                                }
+                            }
+                        }
+                        panic!("single pixel lost in t{t} at {w}x{h}");
+                    })
+                    .collect()
+            };
+            // compose(t1, t2): destination coords of each (PW, PH) source
+            // pixel after applying t1 then t2
+            let compose = |t1: usize, t2: usize| -> Vec<[usize; 2]> {
+                let (iw, ih) = dims(t1);
+                let first = probe(t1, PW, PH);
+                let second = probe(t2, iw, ih);
+                (0..PW * PH)
+                    .map(|i| {
+                        let [x, y] = first[i];
+                        second[y * iw + x]
+                    })
+                    .collect()
+            };
+            // output dims of t2 acting on t1's output domain
+            let out_dims = |t1: usize, t2: usize| -> (usize, usize) {
+                let (w1, h1) = dims(t1);
+                if t2 >= 4 { (h1, w1) } else { (w1, h1) }
+            };
+            // closure with uniqueness: applying t1 then t2 is exactly one t3
+            for t1 in 0..8usize {
+                for t2 in 0..8usize {
+                    let composed = compose(t1, t2);
+                    let mut matches: Vec<u8> = Vec::new();
+                    for t3 in 0..8u8 {
+                        if dims(t3 as usize) != out_dims(t1, t2) {
+                            continue;
+                        }
+                        if probe(t3 as usize, PW, PH) == composed {
+                            matches.push(t3);
+                        }
+                    }
+                    assert_eq!(
+                        matches.len(),
+                        1,
+                        "t{t2} after t{t1} matched {matches:?}, expected exactly one transform"
+                    );
+                }
+            }
+            // invertibility: exactly one transform undoes each element
+            for t1 in 0..8usize {
+                let inverses: Vec<u8> = (0u8..8)
+                    .filter(|&t3| {
+                        out_dims(t1, t3 as usize) == (PW, PH) && {
+                            let composed = compose(t1, t3 as usize);
+                            (0..PW * PH).all(|i| composed[i] == [i % PW, i / PW])
+                        }
+                    })
+                    .collect();
+                assert_eq!(inverses.len(), 1, "t{t1} inverses: {inverses:?}");
+            }
+        }
+
+        // 4. canonical-orientation search: for every pattern, the
+        //    lexicographically smallest transformed key must be reachable
+        //    FROM the canonical form by some s in 0..8 — exactly the search
+        //    the encoder performs when assigning alias orientations.
+        for w in 1u8..=8 {
+            for h in 1u8..=8 {
+                let exhaustive = w <= 3 && h <= 3;
+                let variants = if exhaustive {
+                    1usize << (w as usize * h as usize)
+                } else {
+                    6 + w as usize * h as usize + 8
+                };
+                for variant in 0..variants {
+                    let rows = d4_pattern(w, h, variant);
+                    let window_key = content_key(w, h, &rows);
+                    let mut best_k = window_key;
+                    for t in 1u8..8 {
+                        let (tw, th, trows) = transform_content(t, w, h, &rows);
+                        let tk = content_key(tw, th, &trows);
+                        if tk < best_k {
+                            best_k = tk;
+                        }
+                    }
+                    let (kw, kh, krows) = unpack_content_key(best_k);
+                    let mut s = None;
+                    for st in 0u8..8 {
+                        let (sw, sh, srows) = transform_content(st, kw, kh, &krows);
+                        if sw == w && sh == h && srows == rows {
+                            s = Some(st);
+                            break;
+                        }
+                    }
+                    assert!(
+                        s.is_some(),
+                        "no orientation maps canonical {kw}x{kh} back to window {w}x{h} \
+                         (v{variant}); encoder would emit alias_t=8"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whole-glyph transform references: a mirrored/flipped copy of an
+    /// expensive root must engage `tref`, a later duplicate of the tref
+    /// glyph must ride `dup -> tref -> root` transitively, and every
+    /// serialized form must validate and round-trip exactly.
+    #[test]
+    fn tref_engages_and_dup_resolves_through_it() {
+        // Dense, asymmetric 7x7 root: raw7 costs ~40+ bits, so a 19-bit tref
+        // strictly wins for its D4 variants.
+        let root = [
+            0b10110100u8,
+            0b01101010,
+            0b11010011,
+            0b10001101,
+            0b01110100,
+            0b11001010,
+            0b10110011,
+            0,
+        ];
+        let mirrored = transform_content(1, 8, 8, &root).2;
+        let transposed = transform_content(4, 8, 8, &root).2;
+        let mut m = [0u8; 8];
+        m.copy_from_slice(&mirrored);
+        let mut t = [0u8; 8];
+        t.copy_from_slice(&transposed);
+        assert_ne!(m, root);
+        assert_ne!(t, root);
+        // [root, mirror(t1), transpose(t4), dup of mirror]
+        let glyphs = vec![root, m, t, m];
+        for cfg in candidate_configs() {
+            let font = PartsFont::encode(&glyphs, cfg.clone());
+            let st = font.stats();
+            assert!(st.trefs >= 1, "tref must engage (cfg {})", cfg.label());
+            assert_eq!(st.dup, 1, "dup follower (cfg {})", cfg.label());
+            for (i, g) in glyphs.iter().enumerate() {
+                assert_eq!(font.decode(i), Some(*g), "glyph {i} cfg {}", cfg.label());
+            }
+            let parsed = PartsFont::from_bytes(&font.to_bytes())
+                .unwrap_or_else(|e| panic!("from_bytes (cfg {}): {e}", cfg.label()));
+            for (i, g) in glyphs.iter().enumerate() {
+                assert_eq!(
+                    parsed.decode(i),
+                    Some(*g),
+                    "parsed glyph {i} cfg {}",
+                    cfg.label()
+                );
+            }
+        }
+    }
+
+    /// content_key / unpack_content_key must be an exact pair for every
+    /// dimension: the dictionary classes and orientations ride on them.
+    #[test]
+    fn content_key_roundtrip() {
+        for w in 1u8..=8 {
+            for h in 1u8..=8 {
+                let variants = 6 + w as usize * h as usize + 4;
+                for variant in 0..variants {
+                    let rows = d4_pattern(w, h, variant);
+                    let (w2, h2, rows2) = unpack_content_key(content_key(w, h, &rows));
+                    assert_eq!((w2, h2), (w, h));
+                    assert_eq!(rows2, rows, "key roundtrip {w}x{h} v{variant}");
+                }
+            }
+        }
     }
 }

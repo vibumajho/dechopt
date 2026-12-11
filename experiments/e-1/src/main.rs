@@ -438,6 +438,7 @@ fn dyn_clone_boxed(f: &dyn GlyphFormat) -> Box<dyn GlyphFormat> {
         formats::ids::HUF7_ROW64 => Box::new(formats::huffman::Huf7Row64),
         formats::ids::HUF7_SHARED => Box::new(formats::huffman::Huf7Shared64),
         formats::ids::HUF7_BAND => Box::new(formats::huffman::Huf7Band64),
+        formats::ids::HUF7_BAND_TRANSPOSE => Box::new(formats::huffman::Huf7Band64Transpose),
         other => formats::all_formats()
             .into_iter()
             .find(|g| g.id() == other)

@@ -658,6 +658,9 @@ const HUF7_CTX_BANDS: [usize; 7] = [0, 0, 1, 1, 1, 1, 2];
 struct Huf7Font<'a> {
     block_shift: u8,
     ctx_map: &'static [usize; 7],
+    /// Glyphs are exactly transposed before band coding and transposed back
+    /// after decode (transpose variant only).
+    transposed: bool,
     tables: Vec<CodeTable>,
     exceptions: Vec<Huf7Exception>,
     block_offsets: Vec<u32>,
@@ -693,7 +696,10 @@ impl Huf7Font<'_> {
             }
             rows[7] = outer as u8; // row 8
         }
-        Ok(Glyph::from_rows(rows))
+        let g = Glyph::from_rows(rows);
+        // The transpose variant encoded the transposed glyph: undo it. Skips
+        // (rank == None) never surface a glyph, so no transpose is needed.
+        Ok(if self.transposed { g.transposed() } else { g })
     }
 
     fn glyph(&self, rank: usize) -> Result<Glyph, FormatError> {
@@ -740,13 +746,15 @@ fn encode_huf7(
     font: &FontData,
     block_shift: u8,
     ctx_map: &'static [usize; 7],
+    transpose: bool,
 ) -> Result<Vec<u8>, FormatError> {
     let ctx_count = ctx_map.iter().max().expect("non-empty map") + 1;
     let rank_count = font.glyph_count();
     // Pass 1: per-context frequencies over the 7-bit body alphabet.
     let mut freqs = vec![[0u32; 256]; ctx_count];
     for g in font.glyphs() {
-        let rows = g.rows();
+        let glyph = if transpose { g.transposed() } else { *g };
+        let rows = glyph.rows();
         for (y, &row) in rows.iter().enumerate().take(HUF7_CTX) {
             let v = ((row >> 1) & 0x7F) as usize; // body bits x0..x6
             freqs[ctx_map[y]][v] += 1;
@@ -766,11 +774,12 @@ fn encode_huf7(
         if rank % (1usize << block_shift) == 0 {
             offsets.push(w.bit_len() as u32);
         }
-        let rows = g.rows();
+        let glyph = if transpose { g.transposed() } else { *g };
+        let rows = glyph.rows();
         for (y, &row) in rows.iter().enumerate().take(HUF7_CTX) {
             tables[ctx_map[y]].encode_symbol(&mut w, (row >> 1) & 0x7F);
         }
-        let outer = huf7_outer_of(*g);
+        let outer = huf7_outer_of(glyph);
         if outer != 0 {
             exceptions.push(Huf7Exception {
                 rank: rank as u16,
@@ -806,6 +815,7 @@ fn open_huf7<'a>(
     index: &'a UnicodeIndex,
     expected_block_shift: u8,
     ctx_map: &'static [usize; 7],
+    transposed: bool,
 ) -> Result<Box<dyn GlyphSource + 'a>, FormatError> {
     let ctx_count = ctx_map.iter().max().expect("non-empty map") + 1;
     let payload = blob::read(blob_bytes, id)?;
@@ -921,6 +931,7 @@ fn open_huf7<'a>(
     Ok(Box::new(Huf7Font {
         block_shift,
         ctx_map,
+        transposed,
         tables,
         exceptions,
         block_offsets,
@@ -1049,14 +1060,14 @@ impl GlyphFormat for Huf7Row16 {
         "7-bit-body Huffman per row position (7 contexts), sparse outer exceptions, 16-glyph seek blocks"
     }
     fn encode(&self, font: &FontData) -> Result<Vec<u8>, FormatError> {
-        encode_huf7(ids::HUF7_ROW16, font, 4, &HUF7_CTX_ROWS)
+        encode_huf7(ids::HUF7_ROW16, font, 4, &HUF7_CTX_ROWS, false)
     }
     fn open<'a>(
         &self,
         blob_bytes: &'a [u8],
         index: &'a UnicodeIndex,
     ) -> Result<Box<dyn GlyphSource + 'a>, FormatError> {
-        open_huf7(blob_bytes, ids::HUF7_ROW16, index, 4, &HUF7_CTX_ROWS)
+        open_huf7(blob_bytes, ids::HUF7_ROW16, index, 4, &HUF7_CTX_ROWS, false)
     }
 }
 
@@ -1075,14 +1086,14 @@ impl GlyphFormat for Huf7Row64 {
         "7-bit-body Huffman per row position (7 contexts), sparse outer exceptions, 64-glyph seek blocks"
     }
     fn encode(&self, font: &FontData) -> Result<Vec<u8>, FormatError> {
-        encode_huf7(ids::HUF7_ROW64, font, 6, &HUF7_CTX_ROWS)
+        encode_huf7(ids::HUF7_ROW64, font, 6, &HUF7_CTX_ROWS, false)
     }
     fn open<'a>(
         &self,
         blob_bytes: &'a [u8],
         index: &'a UnicodeIndex,
     ) -> Result<Box<dyn GlyphSource + 'a>, FormatError> {
-        open_huf7(blob_bytes, ids::HUF7_ROW64, index, 6, &HUF7_CTX_ROWS)
+        open_huf7(blob_bytes, ids::HUF7_ROW64, index, 6, &HUF7_CTX_ROWS, false)
     }
 }
 
@@ -1103,14 +1114,21 @@ impl GlyphFormat for Huf7Shared64 {
         "7-bit-body Huffman, one global table (1 context), sparse outer exceptions, 64-glyph seek blocks"
     }
     fn encode(&self, font: &FontData) -> Result<Vec<u8>, FormatError> {
-        encode_huf7(ids::HUF7_SHARED, font, 6, &HUF7_CTX_SHARED)
+        encode_huf7(ids::HUF7_SHARED, font, 6, &HUF7_CTX_SHARED, false)
     }
     fn open<'a>(
         &self,
         blob_bytes: &'a [u8],
         index: &'a UnicodeIndex,
     ) -> Result<Box<dyn GlyphSource + 'a>, FormatError> {
-        open_huf7(blob_bytes, ids::HUF7_SHARED, index, 6, &HUF7_CTX_SHARED)
+        open_huf7(
+            blob_bytes,
+            ids::HUF7_SHARED,
+            index,
+            6,
+            &HUF7_CTX_SHARED,
+            false,
+        )
     }
 }
 
@@ -1131,14 +1149,51 @@ impl GlyphFormat for Huf7Band64 {
         "7-bit-body Huffman, 3 fixed bands [rows 0-1|rows 2-5|row 6], sparse outer exceptions, 64-glyph seek blocks"
     }
     fn encode(&self, font: &FontData) -> Result<Vec<u8>, FormatError> {
-        encode_huf7(ids::HUF7_BAND, font, 6, &HUF7_CTX_BANDS)
+        encode_huf7(ids::HUF7_BAND, font, 6, &HUF7_CTX_BANDS, false)
     }
     fn open<'a>(
         &self,
         blob_bytes: &'a [u8],
         index: &'a UnicodeIndex,
     ) -> Result<Box<dyn GlyphSource + 'a>, FormatError> {
-        open_huf7(blob_bytes, ids::HUF7_BAND, index, 6, &HUF7_CTX_BANDS)
+        open_huf7(blob_bytes, ids::HUF7_BAND, index, 6, &HUF7_CTX_BANDS, false)
+    }
+}
+
+/// (h) Orientation experiment: the exact 8x8 transpose of the huf7 band
+/// model — every glyph is transposed before the fixed 3-band coding (so the
+/// bands become original columns 0..=1 / 2..=5 / 6) and transposed back
+/// after decode. Tests whether the same fixed-band model works better in the
+/// orthogonal direction. All 64 pixels preserved exactly; exceptions carry
+/// the transposed outer ring and roundtrip through the double transpose.
+pub struct Huf7Band64Transpose;
+
+impl GlyphFormat for Huf7Band64Transpose {
+    fn id(&self) -> u8 {
+        ids::HUF7_BAND_TRANSPOSE
+    }
+    fn name(&self) -> &'static str {
+        "huf7-band64-transpose"
+    }
+    fn description(&self) -> &'static str {
+        "transposed 7-bit-body Huffman, 3 fixed bands, sparse outer exceptions, 64-glyph seek blocks"
+    }
+    fn encode(&self, font: &FontData) -> Result<Vec<u8>, FormatError> {
+        encode_huf7(ids::HUF7_BAND_TRANSPOSE, font, 6, &HUF7_CTX_BANDS, true)
+    }
+    fn open<'a>(
+        &self,
+        blob_bytes: &'a [u8],
+        index: &'a UnicodeIndex,
+    ) -> Result<Box<dyn GlyphSource + 'a>, FormatError> {
+        open_huf7(
+            blob_bytes,
+            ids::HUF7_BAND_TRANSPOSE,
+            index,
+            6,
+            &HUF7_CTX_BANDS,
+            true,
+        )
     }
 }
 
@@ -1176,6 +1231,7 @@ mod tests {
             Box::new(Huf7Row64),
             Box::new(Huf7Shared64),
             Box::new(Huf7Band64),
+            Box::new(Huf7Band64Transpose),
         ]
     }
     #[test]
@@ -1597,6 +1653,7 @@ mod tests {
         for f in [
             Box::new(Huf7Row16) as Box<dyn GlyphFormat>,
             Box::new(Huf7Row64),
+            Box::new(Huf7Band64Transpose),
         ] {
             let blob_bytes = f.encode(&font).unwrap();
             let src = f.open(&blob_bytes, font.index()).unwrap();
@@ -1690,6 +1747,7 @@ mod tests {
             Box::new(Huf7Band64),
             Box::new(Huf7Row64),
             Box::new(Huf7Row16),
+            Box::new(Huf7Band64Transpose),
         ] {
             let blob_bytes = f.encode(&font).unwrap();
             let src = f.open(&blob_bytes, &index).unwrap();
@@ -1697,6 +1755,44 @@ mod tests {
                 assert_eq!(src.glyph(r).unwrap(), glyphs[r], "{} rank {r}", f.name());
             }
         }
+    }
+
+    #[test]
+    fn huf7_transpose_is_exact_on_asymmetric_glyphs() {
+        // Corner/basis/full/non-symmetric glyphs through the transpose
+        // wrapper: pixel (x,y) must come back at pixel (x,y), including
+        // outer-ring pixels (row 8 / column 8) that ride in the exception
+        // table of the transposed glyph.
+        let mut glyphs = Vec::new();
+        glyphs.push(pixel_of(0, 0)); // diagonal corner (fixed point)
+        glyphs.push(pixel_of(2, 5)); // body basis
+        glyphs.push(pixel_of(7, 3)); // column-8 pixel (outer bits)
+        glyphs.push(pixel_of(4, 7)); // row-8 pixel (outer bits)
+        glyphs.push(pixel_of(7, 7)); // bottom-right corner
+        glyphs.push(Glyph::from_rows([0xF0, 0x0F, 0, 0, 0, 0, 0, 0])); // non-symmetric
+        glyphs.push(Glyph::from_rows([0x18; 8])); // vertical bar
+        glyphs.push(Glyph::blank());
+        glyphs.push(Glyph::from_rows([0xFF; 8])); // full board
+        let scalars: Vec<char> = (0u32..glyphs.len() as u32)
+            .map(|i| char::from_u32(0x3040 + i * 7).expect("scalar"))
+            .collect();
+        let (font, index) = FontData::synthetic(&scalars, &glyphs);
+        let blob_bytes = Huf7Band64Transpose.encode(&font).unwrap();
+        let src = Huf7Band64Transpose.open(&blob_bytes, &index).unwrap();
+        for (r, want) in glyphs.iter().enumerate() {
+            assert_eq!(
+                src.glyph(r).unwrap(),
+                *want,
+                "transpose rank {r}: all 64 pixels must survive"
+            );
+        }
+        // Exceptions carry the transposed outer ring: exactly the glyphs
+        // whose transposed outer ring is nonzero (count already asserted).
+        let expected = glyphs
+            .iter()
+            .filter(|g| huf7_outer_of(g.transposed()) != 0)
+            .count();
+        assert_eq!(src.exception_count(), Some(expected));
     }
 
     #[test]

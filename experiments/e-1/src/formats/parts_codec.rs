@@ -3,8 +3,8 @@
 //!
 //! The parts codec (`crate::parts`) builds a glyph from a shared patch
 //! dictionary: each glyph references placed patches plus a residual, and
-//! the whole font serializes as MPT2 bytes with its own checksum. This
-//! wrapper wraps those complete MPT2 bytes in the common blob framing so
+//! the whole font serializes as MPT3 bytes with its own checksum. This
+//! wrapper wraps those complete MPT3 bytes in the common blob framing so
 //! every representation travels through the same loader path, and adapts
 //! `[u8; 8]` glyph rows to [`Glyph`].
 //!
@@ -155,7 +155,7 @@ impl GlyphFormat for PartsGlyphFormat {
         if parts_font.glyph_count() != font.glyph_count() {
             return Err(FormatError::Malformed("parts glyph count mismatch"));
         }
-        // Wrap the complete MPT2 bytes (with their own checksum) in the
+        // Wrap the complete MPT3 bytes (with their own checksum) in the
         // common blob framing.
         Ok(blob::write(self.spec.id, &parts_font.to_bytes()))
     }
@@ -318,15 +318,15 @@ mod tests {
     }
 
     #[test]
-    fn common_framing_wraps_mpt2() {
+    fn common_framing_wraps_mpt3() {
         let (font, index) = sample_font();
         let f = &all_parts_formats()[0];
         let blob_bytes = f.encode(&font).unwrap();
-        // Common framing outside, MPT2 magic inside the payload.
+        // Common framing outside, MPT3 magic inside the payload.
         assert_eq!(&blob_bytes[0..4], b"E1GF");
         assert_eq!(blob_bytes[4], 12);
         let payload = blob::read(&blob_bytes, 12).expect("framing valid");
-        assert_eq!(&payload[0..4], b"MPT2");
+        assert_eq!(&payload[0..4], b"MPT3");
         // The payload is independently self-checked by from_bytes.
         assert!(PartsFont::from_bytes(payload).is_ok());
         let _ = index;
