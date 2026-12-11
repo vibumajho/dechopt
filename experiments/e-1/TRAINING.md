@@ -138,6 +138,8 @@ whose complete serialized cost beat the deterministic parts floor on this font.
 
 The negative result is now supported by a functioning, audited parallel search,
 not by a small serial sample or an unmeasured assumption about GPU usefulness.
+Learned initialization, binary noise, and exact-reward actor–critic experiments
+are documented separately in [`ML.md`](ML.md).
 
 ## Reproduction
 

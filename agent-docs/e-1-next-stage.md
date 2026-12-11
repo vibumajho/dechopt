@@ -3,9 +3,10 @@
 Status: **implemented and evaluated**. This page retains the original design
 proposal. The parallel trainer, optional GPU scorer, verification, and measured
 floor outcome are documented in
-[`experiments/e-1/TRAINING.md`](../experiments/e-1/TRAINING.md). Current format
-results and benchmarks live in
-[`experiments/e-1/RESULTS.md`](../experiments/e-1/RESULTS.md).
+[`experiments/e-1/TRAINING.md`](../experiments/e-1/TRAINING.md). Learned
+initialization/noise and actor–critic results are in
+[`experiments/e-1/ML.md`](../experiments/e-1/ML.md). Current format results and
+benchmarks live in [`experiments/e-1/RESULTS.md`](../experiments/e-1/RESULTS.md).
 
 ## Core idea
 

@@ -163,7 +163,9 @@ The methodology, validation, proxy results, and caveats are recorded in
 The trained-atlas stage subsequently implemented supplied atlases with arbitrary
 windows, a parallel generational island search, and an optional wgpu scorer. Its
 architecture, corrected search measurements, GPU finalist experiment, and strict
-floor outcome are documented in [`TRAINING.md`](TRAINING.md).
+floor outcome are documented in [`TRAINING.md`](TRAINING.md). Learned
+initialization, binary noise, and the budgeted actor–critic model are evaluated
+in [`ML.md`](ML.md).
 
 ## Verification and reproduction
 
@@ -188,11 +190,12 @@ byte-identical artifacts.
 
 Final checks:
 
-- **232 tests pass in debug**, **234 in release**, and **248 with the optional
-  GPU feature**, with 5, 5, and 7 ignored measurement probes respectively.
-- Parallel verification with seven workers per suite measured 11.12 s in debug,
-  17.85 s in release, and 17.77 s with the GPU feature, all below the 20 s
-  per-scenario ceiling.
+- **243 tests pass in debug**, **245 in release**, and **259 with the optional
+  GPU feature**, with 7, 7, and 9 ignored measurement probes respectively.
+- Suite timings were 15.24 s in debug, 19.99 s in release, and 19.54 s with the
+  GPU feature, all below the 20 s per-scenario ceiling.
+- The Python model suite adds **232 passes with 3 skipped long probes** in
+  19.74 s, with no warnings.
 - All 23 formats pass exact full-font roundtrip and determinism gates.
 - `cargo fmt --check` and `git diff --check` pass; builds emit no warnings.
 - No `unsafe` code is used.

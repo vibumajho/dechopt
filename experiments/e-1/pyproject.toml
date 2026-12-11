@@ -1,0 +1,25 @@
+[project]
+name = "e1-ml"
+version = "0.1.0"
+description = "PyTorch atlas-training experiment (e-1 ML subproject)"
+authors = [
+    { name = "umajho", email = "umajho@proton.me" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5.5",
+    "safetensors>=0.8.0",
+    "torch>=2.15.0",
+]
+
+[project.scripts]
+e1-ml = "e1_ml:main"
+
+[build-system]
+requires = ["uv_build>=0.11.6,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

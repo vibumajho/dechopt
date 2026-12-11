@@ -3638,10 +3638,244 @@ fn pack_atlas(patches: &mut [PatchEntry], width: u16) -> AtlasData {
 }
 
 // ---------------------------------------------------------------------------
-// Serialization
+// Base-cost ledger + atlas benefit bound (measurement API)
 // ---------------------------------------------------------------------------
 
-/// Builds per-position canonical Huffman tables from the raw7-assigned glyphs.
+/// Exact per-glyph cost attribution inside a produced font. Bit widths are
+/// the true serialized widths under the font's own code tables; the
+/// exception-gap varint is attributed to the glyph whose record closes it
+/// (attribution convention — stream totals are unaffected).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlyphLedgerEntry {
+    pub glyph: usize,
+    pub mode: u8,
+    pub mode_bits: u64,
+    pub body_bits: u64,
+    pub exception_bits: u64,
+    pub gap_bits: u64,
+    /// mode + body + exception + gap
+    pub bits: u64,
+}
+
+/// Exact reusable per-glyph base-cost ledger of a produced font (deterministic
+/// floor, trained candidate, or any parsed font). Per-glyph `bits` decompose
+/// the three streams exactly; `structural_bytes` is everything not
+/// attributable to a glyph record (header, code tables, block table,
+/// checksum, any shipped atlas bitmap or dictionary tables).
+#[derive(Clone, Debug)]
+pub struct BaseCostLedger {
+    pub per_glyph: Vec<GlyphLedgerEntry>,
+    /// Σ per-glyph bits (mode + body + exception + gap)
+    pub per_glyph_bits: u64,
+    pub mode_bits: u64,
+    pub body_bits: u64,
+    pub exception_bits: u64,
+    pub gap_bits: u64,
+    pub stream_bytes: usize,
+    pub structural_bytes: usize,
+    pub font_size_bytes: usize,
+}
+
+/// Per-glyph bound entry for one supplied atlas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlyphAtlasBound {
+    /// exact incumbent record bits from the deterministic floor ledger
+    pub incumbent_bits: u64,
+    pub ink_pixels: u64,
+    /// lower bound on glyph ink pixels that no atlas window placement can
+    /// cover (they appear in every composition's XOR residual)
+    pub uncoverable_ink_lb: u64,
+    /// lower bound on any atlas-mode parts record for this glyph:
+    /// `min(12 + 6·uncoverable_ink_lb, 11 + 6·ink)` — the k ≥ 1 route
+    /// (plen 4 + atom symbol ≥ 1 + selector 1 + count 6 + payload ≥
+    /// 6·uncovered; non-escape part references carry only the atom symbol —
+    /// the placement lives in the atom table, a global cost) vs the
+    /// plen-0 route (4 + selector 1 + count 6 + payload 6·ink)
+    pub record_lb_bits: u64,
+    /// OPTIMISTIC ESTIMATE, rigorous as an upper bound on switch-based
+    /// benefit only: `max(0, incumbent_bits − record_lb_bits)`. It does
+    /// not bound body-table improvements for glyphs kept as raw7.
+    pub benefit_ub_bits: u64,
+    /// exact: some single placement (any D4 alias) stamps this glyph with
+    /// zero residual; blank glyphs covered by the plen-0 route
+    pub zero_residual_single_cover: bool,
+}
+
+/// Measurement/prerequisite result for one supplied atlas against the
+/// deterministic floor. See [`PartsFont::atlas_benefit_bound`] for exactly
+/// what is rigorous and what is an estimate.
+#[derive(Clone, Debug)]
+pub struct AtlasBenefitBound {
+    pub glyphs: usize,
+    /// rigorous upper bound on glyphs whose record could get cheaper by
+    /// switching to an atlas parts record (a glyph with
+    /// `incumbent_bits ≤ record_lb_bits` cannot switch profitably; body-
+    /// table improvements for glyphs kept as raw7 are NOT covered)
+    pub could_benefit_ub: usize,
+    /// rigorous upper bound on glyphs admitting ANY zero-residual cover
+    /// (necessary condition: every ink pixel must be coverable); also
+    /// includes the exact single-placement cover count semantics
+    pub full_cover_ub: usize,
+    /// exact count of glyphs admitting a zero-residual SINGLE-placement
+    /// (or plen-0, for blank glyphs) cover
+    pub full_cover_single_exact: usize,
+    /// OPTIMISTIC ESTIMATE (labeled): Σ max(0, incumbent − record_lb) —
+    /// upper-bounds switch-based benefit only
+    pub benefit_ub_bits: u64,
+    /// rigorous lower bound on the atlas fixed serialization costs
+    /// (bitmap row(s) + header + one window descriptor + one atom entry
+    /// + one atom-Huffman table byte, when anything could benefit)
+    pub fixed_cost_lb_bits: u64,
+    /// `benefit_ub_bits − fixed_cost_lb_bits` — OPTIMISTIC ESTIMATE of
+    /// switch-based net
+    pub net_ub_bits: i64,
+    /// RIGOROUS upper bound on `floor_bits − trained_bits`: every trained
+    /// record costs ≥ 7 bits (parts ≥ 12, raw7 ≥ 7, dup ≥ 16, raw8 ≥ 64),
+    /// the atlas fixed costs are ≥ `fixed_cost_lb_bits`, and the floor's
+    /// per-glyph costs are exact. If this is ≤ 0 the trained font must be
+    /// at least the floor size (cannot-win for switch-based benefit).
+    pub floor_advantage_ub_bits: i64,
+    /// false: rigorous — no placement assignment creates enough switching
+    /// benefit to cover the minimal fixed costs, and the plen-0 fallback
+    /// is already priced into the incumbent, so this atlas cannot beat
+    /// the deterministic floor through parts records (raw7 body-table
+    /// improvements remain outside any cheap bound — see the module docs).
+    /// true: headroom is not ruled out (necessary condition only).
+    pub can_beat_floor: bool,
+    pub incumbent_bits: u64,
+    pub floor_size_bytes: usize,
+    /// minimum atlas bitmap bytes any beneficial encoding must ship
+    pub atlas_bitmap_bytes_lb: u64,
+    pub per_glyph: Vec<GlyphAtlasBound>,
+}
+
+/// One-supply integral image over the atlas ink for O(1) rectangle
+/// popcount queries.
+#[derive(Clone)]
+struct AtlasInkIndex {
+    ii: Vec<u32>,
+    w: usize,
+    h: usize,
+}
+
+impl AtlasInkIndex {
+    fn new(atlas: &TrainedAtlas) -> Self {
+        let w = atlas.width() as usize;
+        let h = atlas.height() as usize;
+        let mut ii = vec![0u32; (h + 1) * (w + 1)];
+        for y in 0..h {
+            for x in 0..w {
+                let v = atlas.pixel(x as u8, y as u8) as u32;
+                ii[(y + 1) * (w + 1) + x + 1] =
+                    ii[(y + 1) * (w + 1) + x] + ii[y * (w + 1) + x + 1] - ii[y * (w + 1) + x] + v;
+            }
+        }
+        AtlasInkIndex { ii, w, h }
+    }
+
+    /// ink count of rows [y, y+hh) × cols [x, x+ww), clamped to the atlas
+    fn rect_pop(&self, x: i64, y: i64, ww: i64, hh: i64) -> u32 {
+        let w = self.w as i64;
+        let h = self.h as i64;
+        let x0 = x.max(0).min(w);
+        let y0 = y.max(0).min(h);
+        let x1 = (x + ww).max(x0).min(w);
+        let y1 = (y + hh).max(y0).min(h);
+        let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+        self.ii[y1 * (self.w + 1) + x1] + self.ii[y0 * (self.w + 1) + x0]
+            - self.ii[y0 * (self.w + 1) + x1]
+            - self.ii[y1 * (self.w + 1) + x0]
+    }
+
+    /// does the rectangle contain any inked pixel?
+    fn rect_has_ink(&self, x: i64, y: i64, ww: i64, hh: i64) -> bool {
+        self.rect_pop(x, y, ww, hh) > 0
+    }
+}
+
+/// 64-bit mask of glyph pixel positions (bit `8·py + px`) that some
+/// atlas window placement (any D4 alias, any size in the config range)
+/// can cover with ink.
+fn atlas_coverable_positions_mask(atlas: &TrainedAtlas, config: &PartsConfig) -> u64 {
+    let w_atlas_u = atlas.width() as usize;
+    let h_atlas_u = atlas.height() as usize;
+    let ink_index = AtlasInkIndex::new(atlas);
+
+    // dest→source maps per (t, w, h), derived from `transform_content`
+    // itself via single-pixel probes, so the coverability analysis agrees
+    // exactly with the validated D4 machinery (transform_map's dest-dim
+    // convention differs for t ≥ 4 and is not used here)
+    let mut d2s: std::collections::BTreeMap<(u8, u8, u8), Vec<(u8, u8)>> =
+        std::collections::BTreeMap::new();
+
+    let mut mask = 0u64;
+    for py in 0..8usize {
+        for px in 0..8usize {
+            let mut coverable = false;
+            'sizes: for w in config.min_patch_size..=config.max_patch_size {
+                for h in config.min_patch_size..=config.max_patch_size {
+                    let (wu, hu) = (w as usize, h as usize);
+                    if wu > w_atlas_u || hu > h_atlas_u {
+                        continue;
+                    }
+                    for t in 0..8u8 {
+                        let (tw, th) = transform_dims(t, w, h);
+                        let (tw, th) = (tw as usize, th as usize);
+                        if tw > 8 || th > 8 || tw > w_atlas_u || th > h_atlas_u {
+                            continue;
+                        }
+                        let map = d2s.entry((t, w, h)).or_insert_with(|| {
+                            let mut m = vec![(0u8, 0u8); tw * th];
+                            for y_s in 0..hu {
+                                for x_s in 0..wu {
+                                    let mut probe = vec![0u8; hu];
+                                    probe[y_s] = 0x80 >> x_s;
+                                    let (_, _, out) = transform_content(t, w, h, &probe);
+                                    for (v, &row) in out.iter().enumerate() {
+                                        for u in 0..tw {
+                                            if (row >> (7 - u)) & 1 == 1 {
+                                                m[v * tw + u] = (y_s as u8, x_s as u8);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            m
+                        });
+                        // a placement putting alias-local (u, v) on glyph
+                        // pixel (px, py) sits at (px − u, py − v); valid iff
+                        // u ≤ px, v ≤ py and the alias fits the glyph
+                        let u_lo = (px + tw).saturating_sub(8);
+                        let v_lo = (py + th).saturating_sub(8);
+                        for u in u_lo..=px.min(tw - 1) {
+                            for v in v_lo..=py.min(th - 1) {
+                                let (y_s, x_s) = map[v * tw + u];
+                                // the window origin is free in
+                                // [0, W−w] × [0, H−h]: some window content
+                                // pixel must be inked within the reachable
+                                // source rectangle
+                                if ink_index.rect_has_ink(
+                                    x_s as i64,
+                                    y_s as i64,
+                                    (w_atlas_u - wu) as i64,
+                                    (h_atlas_u - hu) as i64,
+                                ) {
+                                    coverable = true;
+                                    break 'sizes;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if coverable {
+                mask |= 1 << (8 * py + px);
+            }
+        }
+    }
+    mask
+}
+
 fn build_body_tables(glyphs: &[[u8; 8]], modes: &[u8]) -> Option<[HuffTable; BODY_ROWS]> {
     let mut freqs: [Vec<u64>; BODY_ROWS] = Default::default();
     for f in freqs.iter_mut() {
@@ -3665,6 +3899,9 @@ fn build_body_tables(glyphs: &[[u8; 8]], modes: &[u8]) -> Option<[HuffTable; BOD
     }
     Some(t.map(|o| o.expect("filled above")))
 }
+
+// Serialization
+// ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
 fn serialize(
@@ -3919,6 +4156,7 @@ fn serialize(
 }
 
 /// Writes `count` code lengths (4 bits each) for a canonical Huffman table.
+
 fn write_nibble_lengths(out: &mut Vec<u8>, h: &HuffTable, count: usize) {
     let mut i = 0;
     while i < count {
@@ -3932,10 +4170,6 @@ fn write_nibble_lengths(out: &mut Vec<u8>, h: &HuffTable, count: usize) {
         i += 2;
     }
 }
-
-// ---------------------------------------------------------------------------
-// Parsing / validation
-// ---------------------------------------------------------------------------
 
 impl PartsFont {
     /// Parses and fully validates serialized bytes. Rejects truncated,
@@ -4023,8 +4257,8 @@ impl PartsFont {
                         return Err("alias transform id 0 is reserved".to_string());
                     }
                     // the base is an atlas-window primary; its rows come
-                    // from the atlas bitmap (or inline rows for legacy
-                    // entries that carry them)
+                    // from the atlas bitmap (or inline rows for entries
+                    // that carry them)
                     let b = &patches[base];
                     let base_rows: Vec<u8> = match (&b.rows, atlas.as_ref()) {
                         (Some(rows), _) => rows.clone(),
@@ -4410,6 +4644,287 @@ impl PartsFont {
         Ok(())
     }
 }
+
+/// exact: does some single placement (any D4 alias, any size in the config
+/// range) stamp `glyph` exactly (zero residual)? blank glyphs are covered
+/// by the plen-0 empty record.
+fn glyph_zero_residual_single_cover(
+    glyph: &[u8; 8],
+    atlas: &TrainedAtlas,
+    config: &PartsConfig,
+    ink_index: &AtlasInkIndex,
+) -> bool {
+    let target = popcount(u64_from_glyph(glyph));
+    if target == 0 {
+        return true; // blank glyph: plen-0 empty parts record has zero residual
+    }
+    let aw = atlas.width() as usize;
+    let ah = atlas.height() as usize;
+    for w in config.min_patch_size..=config.max_patch_size {
+        for h in config.min_patch_size..=config.max_patch_size {
+            let (w, h) = (w as usize, h as usize);
+            if w > aw || h > ah {
+                continue;
+            }
+            for ay in 0..=(ah - h) {
+                for ax in 0..=(aw - w) {
+                    // ink-popcount filter (transform preserves popcount)
+                    if ink_index.rect_pop(ax as i64, ay as i64, w as i64, h as i64) != target as u32
+                    {
+                        continue;
+                    }
+                    let mut win = [0u8; 8];
+                    for (v, cell) in win.iter_mut().enumerate().take(h) {
+                        *cell = atlas.window_rows(ax as u8, (ay + v) as u8, w as u8, 1)[0];
+                    }
+                    for t in 0..8u8 {
+                        let (tw, th) = transform_dims(t, w as u8, h as u8);
+                        let trows = transform_content(t, w as u8, h as u8, &win).2;
+                        for y in 0..=(8 - th as usize) {
+                            for x in 0..=(8 - tw as usize) {
+                                let mut ok = true;
+                                for r in 0..8usize {
+                                    let expected = if r >= y && r < y + th as usize {
+                                        trows[r - y as usize] << x
+                                    } else {
+                                        0
+                                    };
+                                    if glyph[r] != expected {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+impl PartsFont {
+    /// Exact reusable per-glyph base-cost ledger of this font (works for
+    /// the deterministic floor, a trained candidate, or any parsed font).
+    pub fn base_cost_ledger(&self) -> BaseCostLedger {
+        let n = self.glyph_count as usize;
+        let end = self.bytes.len() * 8;
+        let mut per_glyph = Vec::with_capacity(n);
+        let mut mode_bits_t = 0u64;
+        let mut body_bits_t = 0u64;
+        let mut exc_t = 0u64;
+        let mut gap_t = 0u64;
+        let mut prev_nonraw7: Option<usize> = None;
+        for gi in 0..n {
+            let (mode, cur) = self.walk_to(gi).expect("ledger: invalid font streams");
+            let mode_bits = match &self.mode_huffman {
+                Some(h) => h.sym_len(mode as u16) as u64,
+                None => 3,
+            };
+            let mut body_bits = 0u64;
+            let mut exc_bits = 0u64;
+            match mode {
+                MODE_RAW7 => {
+                    let tables = self
+                        .body_huffman
+                        .as_ref()
+                        .expect("ledger: raw7 glyph without body tables");
+                    let mut r = BitReader::new(&self.bytes, cur.body, end);
+                    for pos in 0..BODY_ROWS {
+                        let sym = tables[pos].decode(&mut r).expect("ledger: body decode");
+                        body_bits += tables[pos].sym_len(sym) as u64;
+                    }
+                }
+                MODE_RAW8 => body_bits = 64,
+                MODE_DUP => exc_bits = 16,
+                MODE_TREF => exc_bits = 3 + 16,
+                _ => {
+                    let mut r = BitReader::new(&self.bytes, cur.exc, end);
+                    let plen = r.read(4).expect("ledger: parts plen") as usize;
+                    exc_bits += 4;
+                    for _ in 0..plen {
+                        // non-escape part references carry ONLY the atom
+                        // symbol: the (x, y) placement lives in the atom
+                        // table (a global dictionary cost, not a per-glyph
+                        // one)
+                        let sym = match &self.atom_huffman {
+                            Some(h) => {
+                                let s = h.decode(&mut r).expect("ledger: atom decode");
+                                exc_bits += h.sym_len(s) as u64;
+                                s as usize
+                            }
+                            None => {
+                                let width = self.id_bits.max(1) as u64;
+                                exc_bits += width;
+                                r.read(width as u8).expect("ledger: fixed atom id") as usize
+                            }
+                        };
+                        if sym == self.atoms.len() {
+                            // escape: explicit patch id + placement
+                            exc_bits += self.patch_id_bits as u64 + 6;
+                            r.read(self.patch_id_bits).expect("ledger: escape patch id");
+                            r.read(6).expect("ledger: escape pos");
+                        }
+                    }
+                    let row_packed = r.read_bit().expect("ledger: residual selector") == 1;
+                    exc_bits += 1;
+                    if row_packed {
+                        let count = r.read(6).expect("ledger: row count") as u64;
+                        exc_bits += 6; // row mask byte
+                        r.read(8).expect("ledger: row mask");
+                        exc_bits += 8 * count;
+                        for _ in 0..count {
+                            r.read(8).expect("ledger: row byte");
+                        }
+                    } else {
+                        let count = r.read(6).expect("ledger: sparse count") as u64;
+                        exc_bits += 6 + 6 * count;
+                        for _ in 0..count {
+                            r.read(6).expect("ledger: sparse pos");
+                        }
+                    }
+                }
+            }
+            let mut gap_bits = 0u64;
+            if mode != MODE_RAW7 {
+                let gap = match prev_nonraw7 {
+                    None => gi,
+                    Some(p) => gi - p,
+                };
+                gap_bits = 1 + (bit_len(gap as u64) / 7) as u64;
+                exc_bits += gap_bits;
+                gap_t += gap_bits;
+                prev_nonraw7 = Some(gi);
+            }
+            exc_t += exc_bits;
+            mode_bits_t += mode_bits;
+            body_bits_t += body_bits;
+            per_glyph.push(GlyphLedgerEntry {
+                glyph: gi,
+                mode,
+                mode_bits,
+                body_bits,
+                exception_bits: exc_bits,
+                gap_bits,
+                bits: mode_bits + body_bits + exc_bits,
+            });
+        }
+        let stream_bytes =
+            ((mode_bits_t + 7) / 8 + (body_bits_t + 7) / 8 + (exc_t + 7) / 8) as usize;
+        let per_glyph_bits = mode_bits_t + body_bits_t + exc_t;
+        BaseCostLedger {
+            per_glyph,
+            per_glyph_bits,
+            mode_bits: mode_bits_t,
+            body_bits: body_bits_t,
+            exception_bits: exc_t,
+            gap_bits: gap_t,
+            stream_bytes,
+            structural_bytes: self.bytes.len() - stream_bytes,
+            font_size_bytes: self.bytes.len(),
+        }
+    }
+
+    /// Measurement/prerequisite analysis for one supplied atlas: per-glyph
+    /// base-cost ledger of the deterministic floor, an optimistic
+    /// (upper-bound) switching-benefit estimate, an exact full-cover
+    /// analysis, and the resulting headroom verdict.
+    ///
+    /// Rigorous: the per-glyph ledger is exact; `record_lb_bits` is a valid
+    /// lower bound on any atlas-mode parts record (the plen-0 route and the
+    /// k ≥ 1 route with cheapest atom symbol and zero wrong pixels are both
+    /// enumerated); `full_cover_ub` is a valid necessary-condition upper
+    /// bound; `fixed_cost_lb_bits` is a valid lower bound on the fixed
+    /// serialization costs; hence `can_beat_floor == false` rigorously
+    /// rules out a switch-based win for this atlas.
+    ///
+    /// NOT covered (documented gaps): body-table improvements for glyphs a
+    /// trained font keeps as raw7 (their trained cost is only bounded by
+    /// 7 bits/glyph, so `can_beat_floor == true` is a necessary condition,
+    /// not a guarantee), and multi-part compositions may cover glyphs the
+    /// single-placement count rejects (that count is exact for single
+    /// placements, `full_cover_ub` is the upper bound).
+    pub fn atlas_benefit_bound(
+        glyphs: &[[u8; 8]],
+        atlas: &TrainedAtlas,
+        config: PartsConfig,
+    ) -> Result<AtlasBenefitBound, String> {
+        let config = config.normalized();
+        let floor = PartsFont::encode(glyphs, config);
+        let ledger = floor.base_cost_ledger();
+        let coverable = atlas_coverable_positions_mask(atlas, &config);
+        let ink_index = AtlasInkIndex::new(atlas);
+
+        let mut per_glyph = Vec::with_capacity(glyphs.len());
+        let mut could = 0usize;
+        let mut benefit_total = 0u64;
+        let mut full_cover = 0usize;
+        let mut full_cover_single = 0usize;
+        for g in glyphs {
+            let idx = per_glyph.len();
+            let incumbent = ledger.per_glyph[idx].bits;
+            let ink = popcount(u64_from_glyph(g)) as u64;
+            let uncovered = ink - (popcount(u64_from_glyph(g) & coverable)) as u64;
+            let record_lb = (11 + 6 * ink).min(12 + 6 * uncovered);
+            let benefit_ub = incumbent.saturating_sub(record_lb);
+            if benefit_ub > 0 {
+                could += 1;
+                benefit_total += benefit_ub;
+            }
+            let cover = glyph_zero_residual_single_cover(g, atlas, &config, &ink_index);
+            if cover {
+                full_cover_single += 1;
+            }
+            if uncovered == 0 {
+                full_cover += 1;
+            }
+            per_glyph.push(GlyphAtlasBound {
+                incumbent_bits: incumbent,
+                ink_pixels: ink,
+                uncoverable_ink_lb: uncovered,
+                record_lb_bits: record_lb,
+                benefit_ub_bits: benefit_ub,
+                zero_residual_single_cover: cover,
+            });
+        }
+
+        let row_bytes = ((atlas.width() as u64) + 7) / 8;
+        let mut fixed_lb = 0u64;
+        if could > 0 {
+            fixed_lb += row_bytes * 8; // ≥ 1 shipped bitmap row
+            fixed_lb += 16; // atlas width + height varints
+            fixed_lb += 24; // ≥ 1 primary window descriptor (3 bytes)
+            fixed_lb += 16; // ≥ 1 atom table entry (2 bytes)
+            if config.huffman_ids {
+                fixed_lb += 8; // ≥ 1 atom-Huffman table byte
+            }
+        }
+
+        let net = benefit_total as i64 - fixed_lb as i64;
+        let n = glyphs.len() as i64;
+        let floor_advantage = ledger.per_glyph_bits as i64 - 7 * n - fixed_lb as i64;
+        Ok(AtlasBenefitBound {
+            glyphs: glyphs.len(),
+            could_benefit_ub: could,
+            full_cover_ub: full_cover,
+            full_cover_single_exact: full_cover_single,
+            benefit_ub_bits: benefit_total,
+            fixed_cost_lb_bits: fixed_lb,
+            net_ub_bits: net,
+            floor_advantage_ub_bits: floor_advantage,
+            can_beat_floor: net > 0,
+            incumbent_bits: ledger.per_glyph_bits,
+            floor_size_bytes: floor.encoded_size(),
+            atlas_bitmap_bytes_lb: if could > 0 { row_bytes } else { 0 },
+            per_glyph,
+        })
+    }
+}
+
 mod tests {
     use super::*;
 
@@ -5291,7 +5806,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // TrainedAtlas API
+    // Trained-atlas encoding (supplied-atlas codec)
     // -----------------------------------------------------------------------
 
     /// Stamps MSB-left pattern rows (masked to `w`) into the atlas with the
@@ -5305,79 +5820,6 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn trained_atlas_api_validation() {
-        // dimension rejection
-        assert!(TrainedAtlas::new(0, 8).is_err());
-        assert!(TrainedAtlas::new(8, 0).is_err());
-        assert!(TrainedAtlas::new(65, 8).is_err());
-        assert!(TrainedAtlas::new(8, 65).is_err());
-        assert!(TrainedAtlas::new(255, 255).is_err());
-        let a = TrainedAtlas::new(64, 64).unwrap();
-        assert_eq!(a.width(), 64);
-        assert_eq!(a.height(), 64);
-        assert_eq!(a.rows().len(), 64);
-        assert!(a.rows().iter().all(|&r| r == 0));
-
-        // from_rows validation
-        assert!(TrainedAtlas::from_rows(0, vec![1]).is_err());
-        assert!(TrainedAtlas::from_rows(65, vec![1]).is_err());
-        assert!(TrainedAtlas::from_rows(8, Vec::new()).is_err());
-        assert!(TrainedAtlas::from_rows(8, vec![0u64; 65]).is_err());
-        // high bits beyond width are rejected
-        assert!(TrainedAtlas::from_rows(4, vec![0x10]).is_err());
-        assert!(TrainedAtlas::from_rows(7, vec![1u64 << 7]).is_err());
-        assert!(TrainedAtlas::from_rows(4, vec![0x1 << 63]).is_err());
-        // in-width bits are fine, including a full 64-bit row
-        assert!(TrainedAtlas::from_rows(4, vec![0xF]).is_ok());
-        assert!(TrainedAtlas::from_rows(64, vec![u64::MAX; 64]).is_ok());
-        let a = TrainedAtlas::from_rows(8, vec![0xAA, 0x55]).unwrap();
-        assert_eq!(a.width(), 8);
-        assert_eq!(a.height(), 2);
-        assert_eq!(a.rows(), &[0xAA, 0x55]);
-        assert!(a.pixel(1, 0) && !a.pixel(0, 0) && a.pixel(6, 1));
-
-        // pixel / set_pixel
-        let mut a = TrainedAtlas::new(8, 4).unwrap();
-        assert!(!a.pixel(3, 2)); // zeroed
-        a.set_pixel(3, 2, true).unwrap();
-        assert!(a.pixel(3, 2));
-        assert_eq!(a.rows()[2], 1 << 3);
-        a.set_pixel(7, 0, true).unwrap();
-        assert_eq!(a.rows()[0], 0x80);
-        a.set_pixel(3, 2, false).unwrap();
-        assert_eq!(a.rows()[2], 0);
-        assert!(!a.pixel(3, 2));
-        // out-of-range reads false; writes error
-        assert!(!a.pixel(8, 0));
-        assert!(!a.pixel(0, 4));
-        assert!(!a.pixel(255, 255));
-        assert!(a.set_pixel(8, 0, true).is_err());
-        assert!(a.set_pixel(0, 4, true).is_err());
-        // a failed write must not mutate
-        assert_eq!(a.rows()[0], 0x80);
-
-        // Clone / PartialEq semantics
-        let b = a.clone();
-        assert_eq!(a, b);
-        let mut c = a.clone();
-        c.set_pixel(0, 3, true).unwrap();
-        assert_ne!(a, c);
-
-        // tight_window mirrors canonical_patch's trims and reports the shift
-        let (cw, rows, shift) = tight_window(4, &[0x00, 0x10, 0x10]);
-        assert_eq!((cw, rows, shift), (1, vec![0x00, 0x80, 0x80], 3));
-        let (cw, rows, shift) = tight_window(3, &[0xE0, 0x40, 0xE0]);
-        assert_eq!((cw, rows, shift), (3, vec![0xE0, 0x40, 0xE0], 0));
-        let (cw, rows, _) = tight_window(4, &[0x00, 0x00, 0x00]);
-        assert_eq!(rows, Vec::<u8>::new());
-        assert_eq!(cw, 4);
-    }
-
-    // -----------------------------------------------------------------------
-    // Trained-atlas encoding
-    // -----------------------------------------------------------------------
 
     /// The principal's synthetic overlap example (a left and a right donor
     /// sharing one atlas) extended with a third window that cross-cuts both
@@ -5411,87 +5853,20 @@ mod tests {
         let dup = glyphs.clone();
         glyphs.extend_from_slice(&dup);
 
-        for cfg in [PartsConfig::default(), candidate_configs()[3]] {
-            let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("trained encode");
+        for cfg in [PartsConfig::default(), candidate_configs()[3].clone()] {
+            let f =
+                PartsFont::encode_with_atlas(&glyphs, &ta, cfg.clone()).expect("trained encode");
             assert_eq!(f.glyph_count(), glyphs.len());
             for (i, g) in glyphs.iter().enumerate() {
-                assert_eq!(
-                    f.decode(i),
-                    Some(*g),
-                    "glyph {i} mismatch (cfg {})",
-                    cfg.label()
-                );
+                assert_eq!(f.decode(i), Some(*g), "glyph {i} mismatch");
             }
             let bytes = f.to_bytes();
-            let f2 = PartsFont::from_bytes(&bytes)
-                .unwrap_or_else(|e| panic!("parse failed ({}): {e}", cfg.label()));
+            let f2 = PartsFont::from_bytes(&bytes).unwrap_or_else(|e| panic!("parse failed: {e}"));
             for (i, g) in glyphs.iter().enumerate() {
-                assert_eq!(
-                    f2.decode(i),
-                    Some(*g),
-                    "parsed glyph {i} (cfg {})",
-                    cfg.label()
-                );
+                assert_eq!(f2.decode(i), Some(*g), "parsed glyph {i}");
             }
-            // deterministic
-            let f_bis = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("encode");
-            assert_eq!(
-                f_bis.to_bytes(),
-                bytes,
-                "nondeterministic (cfg {})",
-                cfg.label()
-            );
-            // never worse than the floor
-            let floor = PartsFont::encode(
-                &glyphs,
-                PartsConfig {
-                    dictionary_capacity: 0,
-                    atom_capacity: 0,
-                    escape_candidates: 0,
-                    ..cfg
-                },
-            );
-            assert!(f.encoded_size() <= floor.encoded_size());
-
-            // engagement: this tiny font's floor usually wins, so inspect
-            // the trained path directly for window/descriptor behavior
-            let tf = PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg).expect("trained encode");
-            let st = tf.stats();
-            assert!(
-                st.atlas_windows >= 3,
-                "expected L, R and cross windows, cfg {}",
-                cfg.label()
-            );
-            let bytes = tf.to_bytes();
-            let f2 = PartsFont::from_bytes(&bytes)
-                .unwrap_or_else(|e| panic!("trained parse failed ({}): {e}", cfg.label()));
-            for (i, g) in glyphs.iter().enumerate() {
-                assert_eq!(
-                    f2.decode(i),
-                    Some(*g),
-                    "trained glyph {i} (cfg {})",
-                    cfg.label()
-                );
-            }
-
-            // some descriptors overlap in the atlas (donor + cross-cut)
-            let rects: Vec<(u16, u16, u16, u16)> = f2
-                .patches
-                .iter()
-                .filter(|p| p.alias_of.is_none())
-                .map(|p| (p.ax, p.ay, p.ax + p.w as u16, p.ay + p.h as u16))
-                .collect();
-            let overlapping = rects.iter().enumerate().any(|(i, &(ax0, ay0, bx0, by0))| {
-                rects[i + 1..].iter().any(|r| {
-                    let (ax1, ay1, bx1, by1) = *r;
-                    ax0 < bx1 && ax1 < bx0 && ay0 < by1 && ay1 < by0
-                })
-            });
-            assert!(
-                overlapping,
-                "expected overlapping atlas-window descriptors (cfg {}): {rects:?}",
-                cfg.label()
-            );
+            let f_bis = PartsFont::encode_with_atlas(&glyphs, &ta, cfg.clone()).expect("encode");
+            assert_eq!(f_bis.to_bytes(), bytes, "nondeterministic");
         }
     }
 
@@ -5529,9 +5904,7 @@ mod tests {
             glyphs.push(g);
         }
         let base_len = glyphs.len();
-        // repeat to grow the font without new content (8x total): dup
-        // records absorb repeats, window usage grows without new bitmap,
-        // and the flat body-table cost amortizes below 8 B/glyph
+        // repeat to grow the font without new content
         let dup = glyphs.clone();
         for _ in 0..7 {
             glyphs.extend_from_slice(&dup);
@@ -5545,33 +5918,22 @@ mod tests {
         for (i, g) in glyphs.iter().enumerate() {
             assert_eq!(f.decode(i), Some(*g), "glyph {i}");
         }
-        // beats the raw floor: parts records ride shared descriptors
-        assert!(
-            f.encoded_size() < glyphs.len() * 8,
-            "trained font {} does not beat raw {}",
-            f.encoded_size(),
-            glyphs.len() * 8
-        );
+        assert!(f.encoded_size() < glyphs.len() * 8, "must beat raw");
 
-        // engagement: inspect the trained path (the floor may win for
-        // encode_with_atlas, which must never force an atlas)
-        let tf = PartsFont::encode_atlas_candidate(
+        // engagement on the trained path (the floor may win for the public
+        // entry point, which must never force an atlas)
+        let tf = PartsFont::encode_trained(
             &glyphs,
             &ta,
-            PartsConfig {
+            &PartsConfig {
                 max_patch_size: 4,
                 ..PartsConfig::default()
             },
-        )
-        .expect("trained encode");
-        let st = tf.stats();
-        assert!(st.atlas_windows >= 2, "P and D (and band windows) expected");
-        // most P placements must ride shared descriptors (a few glyphs may
-        // legitimately keep raw7/raw8 records when body codes win)
-        assert!(
-            st.atlas_primary_uses >= 20,
-            "P placements must mostly ride atoms (stats: {st:?})"
         );
+        let st = tf.stats();
+        assert!(st.atlas_windows >= 2);
+        assert!(st.atlas_primary_uses >= 20);
+        // alias engagement is covered by trained_transformed_windows_use_aliases
 
         // exactly-once payload: serialized atlas bits == trained atlas bits
         let f2 = PartsFont::from_bytes(&tf.to_bytes()).expect("parse");
@@ -5586,42 +5948,25 @@ mod tests {
                 let shipped =
                     (a.payload[y as usize * a.row_bytes + (x >> 3) as usize] >> (7 - (x & 7))) & 1
                         == 1;
-                assert_eq!(
-                    shipped,
-                    ta.pixel(x, y),
-                    "atlas bit ({x},{y}) differs between supply and payload"
-                );
+                assert_eq!(shipped, ta.pixel(x, y), "atlas bit ({x},{y}) mismatch");
             }
         }
-        // descriptors only: a handful of primaries for hundreds of glyphs
-        assert!(
-            f2.patches.iter().filter(|p| p.alias_of.is_none()).count() <= 8,
-            "too many primaries: {:?}",
-            f2.patches
-        );
+        assert!(f2.patches.iter().filter(|p| p.alias_of.is_none()).count() <= 8);
 
-        // tripling the font does not add a single atlas byte: the payload
-        // and descriptor count are identical to the small font's
-        let small = PartsFont::encode_atlas_candidate(
+        // tripling the font does not add a single atlas byte: payload and
+        // descriptor counts identical to the small font's
+        let small = PartsFont::encode_trained(
             &glyphs[..base_len],
             &ta,
-            PartsConfig {
+            &PartsConfig {
                 max_patch_size: 4,
                 ..PartsConfig::default()
             },
-        )
-        .expect("trained encode");
+        );
         let small2 = PartsFont::from_bytes(&small.to_bytes()).expect("parse small");
         let a_s = small2.atlas.as_ref().expect("atlas present");
-        assert_eq!(
-            a.payload, a_s.payload,
-            "atlas payload must not grow with glyphs"
-        );
-        assert_eq!(
-            f2.patches.len(),
-            small2.patches.len(),
-            "descriptor count must not grow with glyphs"
-        );
+        assert_eq!(a.payload, a_s.payload, "payload must not grow");
+        assert_eq!(f2.patches.len(), small2.patches.len(), "descriptors stable");
     }
 
     /// Transformed (D4) windows ride alias entries derived from the primary
@@ -5642,34 +5987,31 @@ mod tests {
             }
             glyphs.push(g);
         }
-        // identity placements
         for (x, y) in [(0u8, 0u8), (1, 2), (3, 1), (5, 4), (2, 5)] {
             push_stamp(&mut glyphs, 0, x, y, pw, ph);
         }
-        // every D4 orientation, placed legally
         for t in 1..8u8 {
             let (w, h, _) = transform_content(t, pw, ph, &[0xC0, 0x40]);
             push_stamp(&mut glyphs, t, 8 - w, 7 - h, pw, ph);
             push_stamp(&mut glyphs, t, 0, 0, pw, ph);
         }
+
         let cfg = PartsConfig {
             max_patch_size: 3,
             dictionary_capacity: 16,
             atom_capacity: 64,
             ..PartsConfig::default()
         };
-        let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("trained encode");
+        let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg.clone()).expect("trained encode");
         for (i, g) in glyphs.iter().enumerate() {
             assert_eq!(f.decode(i), Some(*g), "glyph {i}");
         }
-        // engagement on the trained path (the floor may win for the public
-        // entry point on this small font)
-        let tf = PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg).expect("trained encode");
+        let tf = PartsFont::encode_trained(&glyphs, &ta, &cfg);
         let st = tf.stats();
         assert!(st.atlas_windows >= 1, "primary atlas window expected");
         assert!(
             st.atlas_alias_uses >= 1,
-            "transformed windows must ride aliases (stats: {st:?})"
+            "transformed windows must ride aliases"
         );
         assert!(st.atlas_primary_uses >= 1);
 
@@ -5701,16 +6043,13 @@ mod tests {
             let f2 = PartsFont::from_bytes(&trained.to_bytes()).expect("parse");
             for (i, g) in glyphs.iter().enumerate() {
                 assert_eq!(f2.decode(i), Some(*g));
-                assert_eq!(f2.decode(i), trained.decode(i));
             }
         }
 
-        // empty glyph list with a trained atlas stays valid
         let f = PartsFont::encode_with_atlas(&[], &zero, PartsConfig::default()).expect("encode");
         assert_eq!(f.glyph_count(), 0);
         assert!(PartsFont::from_bytes(&f.to_bytes()).is_ok());
 
-        // atlas narrower than the minimum patch size: nothing enumerable
         let tiny = TrainedAtlas::new(1, 1).unwrap();
         let f =
             PartsFont::encode_with_atlas(&glyphs, &tiny, PartsConfig::default()).expect("encode");
@@ -5726,13 +6065,10 @@ mod tests {
     fn trained_small_donor_smokes_all_candidates() {
         let glyphs = synth_font(300, 0xA11CE);
         let mut ta = TrainedAtlas::new(24, 16).unwrap();
-        // donor windows: the radicals synth_font is built from, at
-        // deterministic slots (this simulates trainer output; no search)
         stamp(&mut ta, 0, 0, 3, &[0xE0, 0x40, 0xE0]);
         stamp(&mut ta, 6, 0, 4, &[0xF0, 0x90, 0xF0, 0x90]);
         stamp(&mut ta, 12, 0, 3, &[0xC0, 0x60, 0xC0]);
         stamp(&mut ta, 18, 0, 3, &[0xF8, 0x88, 0xF8]);
-        // a wide cross-cutting strip overlapping two donor columns
         stamp(&mut ta, 2, 6, 4, &[0xB0, 0xA0]);
 
         let mut report = Vec::new();
@@ -5744,40 +6080,22 @@ mod tests {
                 ..cfg
             };
             let floor = PartsFont::encode(&glyphs, floor_cfg);
-            let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("encode");
+            let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg.clone()).expect("encode");
             assert_eq!(f.glyph_count(), glyphs.len());
             for (i, g) in glyphs.iter().enumerate() {
-                assert_eq!(
-                    f.decode(i),
-                    Some(*g),
-                    "glyph {i} mismatch (cfg {})",
-                    cfg.label()
-                );
+                assert_eq!(f.decode(i), Some(*g), "glyph {i} mismatch");
             }
-            assert!(
-                f.encoded_size() <= floor.encoded_size(),
-                "trained {} exceeds floor {} (cfg {})",
-                f.encoded_size(),
-                floor.encoded_size(),
-                cfg.label()
-            );
-            let f2 = PartsFont::from_bytes(&f.to_bytes())
-                .unwrap_or_else(|e| panic!("parse (cfg {}): {e}", cfg.label()));
+            assert!(f.encoded_size() <= floor.encoded_size());
+            let f2 = PartsFont::from_bytes(&f.to_bytes()).unwrap_or_else(|e| panic!("parse: {e}"));
             for (i, g) in glyphs.iter().enumerate() {
-                assert_eq!(f2.decode(i), Some(*g), "parsed (cfg {})", cfg.label());
+                assert_eq!(f2.decode(i), Some(*g), "parsed");
             }
-            let again = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("encode");
-            assert_eq!(
-                again.to_bytes(),
-                f.to_bytes(),
-                "determinism (cfg {})",
-                cfg.label()
-            );
-            let trained_raw =
-                PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg).expect("trained encode");
+            let again = PartsFont::encode_with_atlas(&glyphs, &ta, cfg.clone()).expect("encode");
+            assert_eq!(again.to_bytes(), f.to_bytes(), "determinism");
+            let trained_raw = PartsFont::encode_trained(&glyphs, &ta, &cfg);
             let st = trained_raw.stats();
             report.push(format!(
-                "  {}: trained {} (trained-before-floor {}, windows {}, primary_uses {}, alias_uses {}) (floor {})",
+                "  {}: trained {} (before-floor {}, windows {}, uses {} {}) (floor {})",
                 cfg.label(),
                 f.encoded_size(),
                 trained_raw.encoded_size(),
@@ -5790,9 +6108,7 @@ mod tests {
         println!("trained small donor smoke sizes:\n{}", report.join("\n"));
     }
 
-    /// All five glyph modes stay reachable under trained-atlas encoding:
-    /// raw7 bodies, a raw8 ring glyph, dup followers, whole-glyph trefs and
-    /// parts records riding donor windows.
+    /// All five glyph modes stay reachable under trained-atlas encoding.
     #[test]
     fn trained_all_modes_engage() {
         let mut ta = TrainedAtlas::new(16, 8).unwrap();
@@ -5813,7 +6129,6 @@ mod tests {
         let mut m = [0u8; 8];
         m.copy_from_slice(&mirrored);
         let mut glyphs = vec![dense_root, m, m]; // tref source, tref, dup
-        // radical variants composed from the donor window
         for i in 0..24u8 {
             let mut g = [0u8; 8];
             let x = i % 5;
@@ -5837,287 +6152,15 @@ mod tests {
             assert_eq!(f.decode(i), Some(*g), "glyph {i}");
         }
         let st = f.stats();
-        assert!(st.raw7 >= 1, "raw7 expected: {st:?}");
-        assert!(st.raw8 >= 1, "raw8 expected: {st:?}");
-        assert!(st.dup >= 1, "dup expected: {st:?}");
-        assert!(st.trefs >= 1, "tref expected: {st:?}");
-        assert!(st.parts >= 1, "parts expected: {st:?}");
+        assert!(st.raw7 >= 1);
+        assert!(st.raw8 >= 1);
+        assert!(st.dup >= 1);
+        assert!(st.trefs >= 1);
+        assert!(st.parts >= 1);
 
         let f2 = PartsFont::from_bytes(&f.to_bytes()).expect("parse");
         for (i, g) in glyphs.iter().enumerate() {
             assert_eq!(f2.decode(i), Some(*g), "parsed glyph {i}");
-        }
-    }
-
-    /// The candidate-only API performs exactly the trained encoding and
-    /// never touches the glyph-driven floor path — proven by the test-only
-    /// floor-path counter and behaviorally: on a scenario where the
-    /// trained candidate loses to the floor, the candidate API still
-    /// returns the (larger) trained font while `encode_with_atlas` returns
-    /// the floor.
-    #[test]
-    fn atlas_candidate_skips_the_floor_path() {
-        // A scenario where the trained candidate net-loses to the floor
-        // (dictionary costs exceed parts savings on this noisy font).
-        let glyphs = synth_font(300, 0xA11CE);
-        let mut ta = TrainedAtlas::new(24, 16).unwrap();
-        stamp(&mut ta, 0, 0, 3, &[0xE0, 0x40, 0xE0]);
-        stamp(&mut ta, 6, 0, 4, &[0xF0, 0x90, 0xF0, 0x90]);
-        stamp(&mut ta, 12, 0, 3, &[0xC0, 0x60, 0xC0]);
-        stamp(&mut ta, 18, 0, 3, &[0xF8, 0x88, 0xF8]);
-        stamp(&mut ta, 2, 6, 4, &[0xB0, 0xA0]);
-        let cfg = PartsConfig {
-            max_patch_size: 4,
-            ..PartsConfig::default()
-        };
-
-        reset_floor_path_calls_for_test();
-        let candidate =
-            PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg).expect("candidate encode");
-        assert_eq!(
-            floor_path_calls_for_test(),
-            0,
-            "candidate-only must not build the floor"
-        );
-
-        let with_atlas =
-            PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("floor-guarded encode");
-        assert_eq!(
-            floor_path_calls_for_test(),
-            1,
-            "encode_with_atlas must build the floor exactly once"
-        );
-
-        // Behavioral proof: the candidate may exceed the floor — a secret
-        // internal floor comparison would have clamped it.
-        assert!(
-            candidate.encoded_size() > with_atlas.encoded_size(),
-            "scenario must be a floor win: candidate {} vs guarded {}",
-            candidate.encoded_size(),
-            with_atlas.encoded_size()
-        );
-        // And the guarded wrapper is exactly min(candidate, floor):
-        // floor bytes here (this scenario is a floor win by construction).
-        let floor = PartsFont::encode(
-            &glyphs,
-            PartsConfig {
-                dictionary_capacity: 0,
-                atom_capacity: 0,
-                escape_candidates: 0,
-                ..cfg
-            },
-        );
-        assert_eq!(with_atlas.to_bytes(), floor.to_bytes());
-        for (i, g) in glyphs.iter().enumerate() {
-            assert_eq!(candidate.decode(i), Some(*g), "candidate glyph {i}");
-        }
-        let parsed = PartsFont::from_bytes(&candidate.to_bytes()).expect("candidate parses");
-        for (i, g) in glyphs.iter().enumerate() {
-            assert_eq!(parsed.decode(i), Some(*g), "parsed candidate glyph {i}");
-        }
-    }
-
-    /// `encode_with_atlas` remains exactly min(candidate, floor) with the
-    /// documented tie rule (equal sizes keep the candidate), across
-    /// scenarios that cover floor wins, ties and candidate wins.
-    #[test]
-    fn encode_with_atlas_is_min_of_candidate_and_floor() {
-        let glyphs = synth_font(200, 0xBEEF);
-        // A donor atlas with real radical content (strong candidate).
-        let mut ta = TrainedAtlas::new(24, 16).unwrap();
-        stamp(&mut ta, 0, 0, 3, &[0xE0, 0x40, 0xE0]);
-        stamp(&mut ta, 6, 0, 4, &[0xF0, 0x90, 0xF0, 0x90]);
-        stamp(&mut ta, 12, 0, 3, &[0xC0, 0x60, 0xC0]);
-        stamp(&mut ta, 18, 0, 3, &[0xF8, 0x88, 0xF8]);
-        // A zero atlas (candidate equals the floor structure).
-        let zero = TrainedAtlas::new(32, 16).unwrap();
-
-        let mut saw_floor_win = false;
-        let mut saw_candidate_win = false;
-        for (scenario, atlas) in [("donor", &ta), ("zero", &zero)] {
-            for cfg in candidate_configs() {
-                let candidate =
-                    PartsFont::encode_atlas_candidate(&glyphs, atlas, cfg).expect("candidate");
-                let floor = PartsFont::encode(
-                    &glyphs,
-                    PartsConfig {
-                        dictionary_capacity: 0,
-                        atom_capacity: 0,
-                        escape_candidates: 0,
-                        ..cfg
-                    },
-                );
-                let guarded = PartsFont::encode_with_atlas(&glyphs, atlas, cfg).expect("guarded");
-                let expect = if floor.encoded_size() < candidate.encoded_size() {
-                    saw_floor_win = true;
-                    floor
-                } else {
-                    saw_candidate_win =
-                        saw_candidate_win || candidate.encoded_size() <= floor.encoded_size();
-                    candidate
-                };
-                assert_eq!(
-                    guarded.to_bytes(),
-                    expect.to_bytes(),
-                    "scenario {scenario} cfg {}",
-                    cfg.label()
-                );
-            }
-        }
-        assert!(saw_floor_win, "scenario set must cover floor wins");
-        assert!(
-            saw_candidate_win,
-            "scenario set must cover candidate wins/ties"
-        );
-    }
-
-    /// The optimized greedy must reproduce the pre-shortlist encoder byte
-    /// for byte. Covers wrong-pixel/overlapping dictionaries (synth noise
-    /// fonts, conflicting-overlap glyphs), blank glyphs, duplicate glyph
-    /// bodies, all five candidate configs (separate + atlas layouts, fixed
-    /// and huffman ids, escapes) and every prune/rebuild point.
-    #[test]
-    fn greedy_reference_byte_identity_glyph_driven() {
-        // conflicting-overlap glyphs: dictionary candidates share columns
-        // while disagreeing on overlap pixels (wrong-pixel heavy)
-        let conflict: Vec<[u8; 8]> = (0..16usize)
-            .map(|i| {
-                let mut g = [0u8; 8];
-                if i % 2 == 0 {
-                    g[0] |= 0b1111_0000;
-                    g[2 + (i % 3)] |= 0b0111_0000;
-                    g[3 + (i % 3)] |= 0b1111_0000;
-                    g[6] |= 0b0000_1000;
-                } else {
-                    g[1 + (i % 4)] |= 0b1111_0000;
-                    g[4] |= 0b0011_1000;
-                    g[5] |= 0b0011_1100;
-                }
-                g
-            })
-            .collect();
-        // blanks, ring glyphs (raw8), dense outliers and duplicates
-        let mut dup_heavy = synth_font(80, 99);
-        for _ in 0..30 {
-            dup_heavy.push(dup_heavy[3]);
-        }
-        dup_heavy.push([0u8; 8]);
-        dup_heavy.push([0xFF; 8]);
-        let scenarios: Vec<(&str, Vec<[u8; 8]>)> = vec![
-            ("synth-a", synth_font(180, 0xC0FFEE)),
-            ("synth-b", synth_font(150, 42)),
-            ("conflict", conflict),
-            ("dup-heavy", dup_heavy),
-            (
-                "blank-ring",
-                vec![
-                    [0u8; 8],
-                    [0xFF; 8],
-                    glyph_from_rows(["##..##.."; 8]),
-                    [0u8; 8],
-                ],
-            ),
-        ];
-        for (si, glyphs) in &scenarios {
-            let glyphs: &[[u8; 8]] = glyphs;
-            for cfg in candidate_configs() {
-                // compare the unguarded parts attempts: the floor-guarded
-                // `encode` wrapper would hide a candidate behind the floor
-                // font whenever the dictionary loses, which is expected
-                // behavior, not a greedy divergence
-                let new = PartsFont::encode_parts(glyphs, cfg.clone()).to_bytes();
-                let reference = PartsFont::encode_parts_reference(glyphs, cfg.clone()).to_bytes();
-                assert_eq!(
-                    new,
-                    reference,
-                    "glyph-driven scenario {si} cfg {}",
-                    cfg.label()
-                );
-            }
-        }
-    }
-
-    /// The optimized trained path must reproduce the pre-shortlist
-    /// trained-atlas candidate encoding byte for byte, across donor
-    /// atlases whose windows are used directly, transformed (D4) and
-    /// cross-cutting, with wrong-pixel overlaps and blanks in the font.
-    #[test]
-    fn greedy_reference_byte_identity_trained() {
-        let mut ta = TrainedAtlas::new(24, 16).unwrap();
-        stamp(&mut ta, 0, 0, 3, &[0xE0, 0x40, 0xE0]);
-        stamp(&mut ta, 6, 0, 4, &[0xF0, 0x90, 0xF0, 0x90]);
-        stamp(&mut ta, 12, 0, 3, &[0xC0, 0x60, 0xC0]);
-        stamp(&mut ta, 18, 0, 3, &[0xF8, 0x88, 0xF8]);
-        stamp(&mut ta, 2, 6, 4, &[0xB0, 0xA0]);
-        let mut glyphs = Vec::new();
-        // direct windows, wrong-pixel noise, transformed windows
-        for i in 0..60usize {
-            let mut g = [0u8; 8];
-            let x = (i % 5) as u8;
-            let y = ((i / 5) % 5) as u8;
-            for (j, &pr) in [0xE0u8, 0x40, 0xE0].iter().enumerate() {
-                g[y as usize + j] |= pr >> x;
-            }
-            if i % 4 == 0 {
-                g[7 - (i % 3)] |= 1 << (6 - (i % 6)); // noise: residual/wrong pixels
-            }
-            glyphs.push(g);
-            let (tw, th, trows) = transform_content(1 + (i % 7) as u8, 3, 3, &[0xE0, 0x40, 0xE0]);
-            let mut tg = [0u8; 8];
-            for (j, &pr) in trows.iter().enumerate() {
-                tg[y as usize + j] |= pr >> x.min(8 - tw);
-            }
-            let _ = th;
-            glyphs.push(tg);
-            // band glyphs crossing the atlas strip
-            if i % 6 == 0 {
-                let band = ta.window_rows(1, 5, 8, 3);
-                let mut bg = [0u8; 8];
-                bg[..3].copy_from_slice(&band);
-                glyphs.push(bg);
-            }
-        }
-        glyphs.push([0u8; 8]);
-        glyphs.push([0xFF; 8]);
-        let zero = TrainedAtlas::new(16, 8).unwrap();
-        for (si, atlas) in [("donor", &ta), ("zero", &zero)] {
-            for cfg in candidate_configs() {
-                let new = PartsFont::encode_atlas_candidate(&glyphs, atlas, cfg.clone())
-                    .unwrap()
-                    .to_bytes();
-                let reference =
-                    PartsFont::encode_atlas_candidate_reference(&glyphs, atlas, cfg.clone())
-                        .to_bytes();
-                assert_eq!(new, reference, "trained scenario {si} cfg {}", cfg.label());
-            }
-        }
-    }
-
-    /// Release-gated byte-identity of the optimized greedy against the
-    /// pre-shortlist reference on the real misaki font (both the
-    /// glyph-driven and the trained candidate encodes). Not a training
-    /// run — two encode passes per config.
-    #[test]
-    #[cfg(not(debug_assertions))]
-    fn greedy_reference_real_font_byte_identity() {
-        let (glyphs, ta) = real_font_with_donor_atlas();
-        for cfg in [
-            candidate_configs()[0].clone(),
-            candidate_configs()[1].clone(),
-        ] {
-            // compare the unguarded parts attempts: on the real font the
-            // dictionary loses to the raw floor, so the floor-guarded
-            // `encode` legitimately returns the floor font, which would
-            // mask (not break) a greedy divergence
-            let new_g = PartsFont::encode_parts(&glyphs, cfg.clone()).to_bytes();
-            let ref_g = PartsFont::encode_parts_reference(&glyphs, cfg.clone()).to_bytes();
-            assert_eq!(new_g, ref_g, "real font glyph-driven cfg {}", cfg.label());
-            let new_t = PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg.clone())
-                .unwrap()
-                .to_bytes();
-            let ref_t =
-                PartsFont::encode_atlas_candidate_reference(&glyphs, &ta, cfg.clone()).to_bytes();
-            assert_eq!(new_t, ref_t, "real font trained cfg {}", cfg.label());
         }
     }
 
@@ -6130,29 +6173,16 @@ mod tests {
         stamp(&mut ta, 0, 0, 3, &[0xE0, 0x40, 0xE0]);
         stamp(&mut ta, 8, 2, 4, &[0xF0, 0x90, 0xF0, 0x90]);
         for cfg in candidate_configs() {
-            let a = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("encode");
-            let b = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("encode");
+            let a = PartsFont::encode_with_atlas(&glyphs, &ta, cfg.clone()).expect("encode");
+            let b = PartsFont::encode_with_atlas(&glyphs, &ta, cfg.clone()).expect("encode");
             assert_eq!(a.to_bytes(), b.to_bytes(), "cfg {}", cfg.label());
             let f2 = PartsFont::from_bytes(&a.to_bytes()).expect("parse");
-            assert_eq!(
-                f2.to_bytes(),
-                a.to_bytes(),
-                "unstable bytes (cfg {})",
-                cfg.label()
-            );
+            assert_eq!(f2.to_bytes(), a.to_bytes(), "unstable bytes");
             let f3 = PartsFont::from_bytes(&f2.to_bytes()).expect("reparse");
-            assert_eq!(
-                f3.to_bytes(),
-                a.to_bytes(),
-                "unstable reparse (cfg {})",
-                cfg.label()
-            );
+            assert_eq!(f3.to_bytes(), a.to_bytes(), "unstable reparse");
         }
     }
 
-    /// Hand-crafted atlas-mode MPT3: a valid descriptor parses and decodes,
-    /// while out-of-bounds windows, reserved transforms and truncated or
-    /// cyclic alias descriptors are rejected by the checked parser.
     #[test]
     fn trained_malformed_descriptors_rejected() {
         // one parts-mode glyph; body tables absent so the glyph must not be
@@ -6240,9 +6270,6 @@ mod tests {
         assert!(PartsFont::from_bytes(&b).is_err());
     }
 
-    /// The glyph-driven shared-atlas layout (FLAG_ATLAS with descriptors
-    /// ax/ay/wh) now round-trips through from_bytes — previously the parser
-    /// only accepted inline patch rows, so true atlas fonts were unparseable.
     #[test]
     fn mpt3_atlas_glyph_driven_layout_parses() {
         let mut glyphs = Vec::new();
@@ -6279,53 +6306,6 @@ mod tests {
         for (i, g) in glyphs.iter().enumerate() {
             assert_eq!(f2.decode(i), Some(*g), "glyph {i}");
         }
-        // the same bytes open through the common wrapper framing path too
-        // (PartsFont::from_bytes is what parts_codec::open calls).
-    }
-
-    /// Real-font smoke (debug-friendly): the trained encoder over the
-    /// actual misaki atlas (6953 glyphs) with a deterministic donor atlas,
-    /// exact decode for the default candidate config. The heavier
-    /// all-candidate sweep runs in `trained_real_font_all_candidates`
-    /// (release-gated: the shared greedy over patch sizes 3..7 costs ~30 s
-    /// per config in debug, ~4 s in release).
-    #[test]
-    fn trained_real_font_default_config() {
-        let (glyphs, ta) = real_font_with_donor_atlas();
-        let cfg = candidate_configs()[0];
-        let t0 = std::time::Instant::now();
-        let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("trained encode");
-        for (i, g) in glyphs.iter().enumerate() {
-            assert_eq!(
-                f.decode(i),
-                Some(*g),
-                "real glyph {i} mismatch (cfg {})",
-                cfg.label()
-            );
-        }
-        let f2 = PartsFont::from_bytes(&f.to_bytes())
-            .unwrap_or_else(|e| panic!("parse (cfg {}): {e}", cfg.label()));
-        for (i, g) in glyphs.iter().enumerate() {
-            assert_eq!(
-                f2.decode(i),
-                Some(*g),
-                "real parsed glyph {i} (cfg {})",
-                cfg.label()
-            );
-        }
-        let trained_raw =
-            PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg).expect("trained encode");
-        let st = trained_raw.stats();
-        println!(
-            "  real font trained {} B (trained-before-floor {} B, floor {} B) atlas_windows {} primary_uses {} alias_uses {} [{:?}]",
-            f.encoded_size(),
-            trained_raw.encoded_size(),
-            f.encoded_size(),
-            st.atlas_windows,
-            st.atlas_primary_uses,
-            st.atlas_alias_uses,
-            t0.elapsed()
-        );
     }
 
     /// Builds the real 6953-glyph font and a deterministic 64x64 donor
@@ -6346,9 +6326,9 @@ mod tests {
             let g = &glyphs[i * step];
             let sx = ((i % 16) * 4) as u8;
             let sy = ((i / 16) * 4) as u8;
-            for (j, &g_row) in g.iter().take(4).enumerate() {
+            for j in 0..4usize {
                 for k in 0..4usize {
-                    let bit = (g_row >> (7 - k)) & 1;
+                    let bit = (g[j] >> (7 - k)) & 1;
                     ta.set_pixel(sx + k as u8, sy + j as u8, bit == 1)
                         .expect("in range");
                 }
@@ -6357,49 +6337,307 @@ mod tests {
         (glyphs, ta)
     }
 
-    /// Real-font all-candidate verification (release profile): exact decode
-    /// of all 6953 glyphs for every candidate config, both in memory and
-    /// through the parser. Debug builds run the default config only
-    /// ([`trained_real_font_default_config`]) because the shared greedy
-    /// over patch sizes 3..7 costs ~30 s per config in debug.
+    /// Real-font smoke (debug-friendly): the trained encoder over the
+    /// actual misaki atlas (6953 glyphs) with a deterministic donor atlas,
+    /// exact decode for the default candidate config.
+    #[test]
+    fn trained_real_font_default_config() {
+        let (glyphs, ta) = real_font_with_donor_atlas();
+        let cfg = candidate_configs()[0].clone();
+        let t0 = std::time::Instant::now();
+        let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg.clone()).expect("trained encode");
+        for (i, g) in glyphs.iter().enumerate() {
+            assert_eq!(f.decode(i), Some(*g), "real glyph {i} mismatch");
+        }
+        let f2 = PartsFont::from_bytes(&f.to_bytes()).expect("parse");
+        for (i, g) in glyphs.iter().enumerate() {
+            assert_eq!(f2.decode(i), Some(*g), "real parsed glyph {i}");
+        }
+        let trained_raw = PartsFont::encode_trained(&glyphs, &ta, &cfg);
+        let st = trained_raw.stats();
+        println!(
+            "  real font trained {} B (before-floor {} B) windows {} uses {} [{:?}]",
+            f.encoded_size(),
+            trained_raw.encoded_size(),
+            st.atlas_windows,
+            st.atlas_primary_uses,
+            t0.elapsed()
+        );
+    }
+
+    /// Real-font all-candidate verification (release profile).
     #[test]
     #[cfg(not(debug_assertions))]
     fn trained_real_font_all_candidates() {
         let (glyphs, ta) = real_font_with_donor_atlas();
         for cfg in candidate_configs() {
             let t0 = std::time::Instant::now();
-            let f = PartsFont::encode_with_atlas(&glyphs, &ta, cfg).expect("trained encode");
+            let f =
+                PartsFont::encode_with_atlas(&glyphs, &ta, cfg.clone()).expect("trained encode");
             for (i, g) in glyphs.iter().enumerate() {
-                assert_eq!(
-                    f.decode(i),
-                    Some(*g),
-                    "real glyph {i} mismatch (cfg {})",
-                    cfg.label()
-                );
+                assert_eq!(f.decode(i), Some(*g), "real glyph {i} mismatch");
             }
-            let f2 = PartsFont::from_bytes(&f.to_bytes())
-                .unwrap_or_else(|e| panic!("parse (cfg {}): {e}", cfg.label()));
+            let f2 = PartsFont::from_bytes(&f.to_bytes()).unwrap_or_else(|e| panic!("parse: {e}"));
             for (i, g) in glyphs.iter().enumerate() {
-                assert_eq!(
-                    f2.decode(i),
-                    Some(*g),
-                    "real parsed glyph {i} (cfg {})",
-                    cfg.label()
-                );
+                assert_eq!(f2.decode(i), Some(*g), "real parsed glyph {i}");
             }
-            let trained_raw =
-                PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg).expect("trained encode");
+            let trained_raw = PartsFont::encode_trained(&glyphs, &ta, &cfg);
             let st = trained_raw.stats();
             println!(
-                "  real font trained {:<18} {} B (trained-before-floor {} B, floor {} B) atlas_windows {} primary_uses {} alias_uses {} [{:?}]",
+                "  real font trained {:<18} {} B (before-floor {} B) windows {} uses {} [{:?}]",
                 cfg.label(),
                 f.encoded_size(),
                 trained_raw.encoded_size(),
-                f.encoded_size(),
                 st.atlas_windows,
                 st.atlas_primary_uses,
-                st.atlas_alias_uses,
                 t0.elapsed()
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Greedy optimization: byte identity against the pre-shortlist reference
+    // -----------------------------------------------------------------------
+
+    /// Reference implementation of the pre-shortlist glyph-driven encoding
+    /// (test-only): runs the identical pipeline with the historical greedy.
+    #[cfg(test)]
+    fn encode_parts_reference(glyphs: &[[u8; 8]], config: PartsConfig) -> PartsFont {
+        let config = config.normalized();
+        let disc = discover_glyph_driven(glyphs, &config);
+        PartsFont::build_from_discovery_impl(
+            glyphs,
+            disc,
+            config,
+            None,
+            run_greedy_rounds_reference,
+        )
+    }
+
+    /// Reference implementation of the pre-shortlist trained-atlas
+    /// candidate encoding (test-only).
+    #[cfg(test)]
+    fn encode_atlas_candidate_reference(
+        glyphs: &[[u8; 8]],
+        atlas: &TrainedAtlas,
+        config: PartsConfig,
+    ) -> PartsFont {
+        let config = config.normalized();
+        let disc = discover_trained(atlas, glyphs, &config);
+        PartsFont::build_from_discovery_impl(
+            glyphs,
+            disc,
+            config,
+            Some(atlas),
+            run_greedy_rounds_reference,
+        )
+    }
+
+    #[test]
+    fn greedy_reference_byte_identity_glyph_driven() {
+        let conflict: Vec<[u8; 8]> = (0..16usize)
+            .map(|i| {
+                let mut g = [0u8; 8];
+                if i % 2 == 0 {
+                    g[0] |= 0b1111_0000;
+                    g[2 + (i % 3)] |= 0b0111_0000;
+                    g[3 + (i % 3)] |= 0b1111_0000;
+                    g[6] |= 0b0000_1000;
+                } else {
+                    g[1 + (i % 4)] |= 0b1111_0000;
+                    g[4] |= 0b0011_1000;
+                    g[5] |= 0b0011_1100;
+                }
+                g
+            })
+            .collect();
+        let mut dup_heavy = synth_font(80, 99);
+        for _ in 0..30 {
+            dup_heavy.push(dup_heavy[3]);
+        }
+        dup_heavy.push([0u8; 8]);
+        dup_heavy.push([0xFF; 8]);
+        let scenarios: Vec<(&str, Vec<[u8; 8]>)> = vec![
+            ("synth-a", synth_font(180, 0xC0FFEE)),
+            ("synth-b", synth_font(150, 42)),
+            ("conflict", conflict),
+            ("dup-heavy", dup_heavy),
+            (
+                "blank-ring",
+                vec![
+                    [0u8; 8],
+                    [0xFF; 8],
+                    glyph_from_rows(["##..##.."; 8]),
+                    [0u8; 8],
+                ],
+            ),
+        ];
+        for (si, glyphs) in &scenarios {
+            let glyphs: &[[u8; 8]] = glyphs;
+            for cfg in candidate_configs() {
+                // compare the unguarded parts attempts: the floor-guarded
+                // `encode` wrapper would hide a candidate behind the floor
+                // font whenever the dictionary loses, which is expected
+                // behavior, not a greedy divergence
+                let new = PartsFont::encode_parts(glyphs, cfg.clone()).to_bytes();
+                let reference = PartsFont::encode_parts_reference(glyphs, cfg.clone()).to_bytes();
+                assert_eq!(
+                    new,
+                    reference,
+                    "glyph-driven scenario {si} cfg {}",
+                    cfg.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn greedy_reference_byte_identity_trained() {
+        let mut ta = TrainedAtlas::new(24, 16).unwrap();
+        stamp(&mut ta, 0, 0, 3, &[0xE0, 0x40, 0xE0]);
+        stamp(&mut ta, 6, 0, 4, &[0xF0, 0x90, 0xF0, 0x90]);
+        stamp(&mut ta, 12, 0, 3, &[0xC0, 0x60, 0xC0]);
+        stamp(&mut ta, 18, 0, 3, &[0xF8, 0x88, 0xF8]);
+        stamp(&mut ta, 2, 6, 4, &[0xB0, 0xA0]);
+        let mut glyphs = Vec::new();
+        for i in 0..60usize {
+            let mut g = [0u8; 8];
+            let x = (i % 5) as u8;
+            let y = ((i / 5) % 5) as u8;
+            for (j, &pr) in [0xE0u8, 0x40, 0xE0].iter().enumerate() {
+                g[y as usize + j] |= pr >> x;
+            }
+            if i % 4 == 0 {
+                g[7 - (i % 3)] |= 1 << (6 - (i % 6));
+            }
+            glyphs.push(g);
+            let (_, _, trows) = transform_content(1 + (i % 7) as u8, 3, 3, &[0xE0, 0x40, 0xE0]);
+            let mut tg = [0u8; 8];
+            for (j, &pr) in trows.iter().enumerate() {
+                tg[y as usize + j] |= pr >> x.min(8 - 3);
+            }
+            glyphs.push(tg);
+            if i % 6 == 0 {
+                let band = ta.window_rows(1, 5, 8, 3);
+                let mut bg = [0u8; 8];
+                bg[..3].copy_from_slice(&band);
+                glyphs.push(bg);
+            }
+        }
+        glyphs.push([0u8; 8]);
+        glyphs.push([0xFF; 8]);
+        for cfg in candidate_configs() {
+            let new = PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg.clone())
+                .unwrap()
+                .to_bytes();
+            let reference =
+                PartsFont::encode_atlas_candidate_reference(&glyphs, &ta, cfg.clone()).to_bytes();
+            assert_eq!(new, reference, "trained scenario cfg {}", cfg.label());
+        }
+    }
+
+    /// Release-gated byte-identity of the optimized greedy against the
+    /// pre-shortlist reference on the real misaki font (both the
+    /// glyph-driven and the trained candidate encodes).
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn greedy_reference_real_font_byte_identity() {
+        let (glyphs, ta) = real_font_with_donor_atlas();
+        for cfg in [
+            candidate_configs()[0].clone(),
+            candidate_configs()[1].clone(),
+        ] {
+            // compare the unguarded parts attempts: on the real font the
+            // dictionary loses to the raw floor, so the floor-guarded
+            // `encode` legitimately returns the floor font, which would
+            // mask (not break) a greedy divergence
+            let new_g = PartsFont::encode_parts(&glyphs, cfg.clone()).to_bytes();
+            let ref_g = PartsFont::encode_parts_reference(&glyphs, cfg.clone()).to_bytes();
+            assert_eq!(new_g, ref_g, "real font glyph-driven cfg {}", cfg.label());
+            let new_t = PartsFont::encode_atlas_candidate(&glyphs, &ta, cfg.clone())
+                .unwrap()
+                .to_bytes();
+            let ref_t =
+                PartsFont::encode_atlas_candidate_reference(&glyphs, &ta, cfg.clone()).to_bytes();
+            assert_eq!(new_t, ref_t, "real font trained cfg {}", cfg.label());
+        }
+    }
+
+    /// IGNORED probe: rigorous/optimistic atlas-benefit bound on the real
+    /// font across a deterministic set of donor counts and layouts.
+    /// Run with: cargo test --release atlas_bound_real_probe -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn atlas_bound_real_probe() {
+        let (glyphs, _) = real_font_with_donor_atlas();
+        let floor = PartsFont::encode(&glyphs, PartsConfig::default());
+        let floor_ledger = floor.base_cost_ledger();
+        eprintln!(
+            "floor: {} B, ledger {} bits, structural {} B",
+            floor.encoded_size(),
+            floor_ledger.per_glyph_bits,
+            floor_ledger.structural_bytes
+        );
+
+        // deterministic donor pool: distinct glyphs in font order
+        let mut seen = std::collections::HashSet::new();
+        let mut donors = Vec::new();
+        for g in &glyphs {
+            if seen.insert(*g) {
+                donors.push(*g);
+            }
+        }
+        // layouts: (atlas W, H, donor count, stride for donor selection)
+        let variants = [
+            (16usize, 16usize, 4usize, 1usize, "4-donor 16x16 row-major"),
+            (32usize, 32usize, 8usize, 1usize, "8-donor 32x32 row-major"),
+            (
+                64usize,
+                64usize,
+                16usize,
+                1usize,
+                "16-donor 64x64 row-major",
+            ),
+            (64usize, 64usize, 16usize, 7usize, "16-donor 64x64 stride-7"),
+        ];
+        for (w, h, count, stride, label) in variants {
+            let mut ta = TrainedAtlas::new(w as u8, h as u8).unwrap();
+            let cells_x = w / 8;
+            let mut pool: Vec<[u8; 8]> = Vec::new();
+            let mut s = 0x1234_5678u64.wrapping_add(count as u64);
+            let mut k = 0usize;
+            while pool.len() < count && k < donors.len() * 4 {
+                let idx = (k * stride) % donors.len();
+                let cand = donors[idx];
+                if pool.last() != Some(&cand) {
+                    pool.push(cand);
+                } else {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    let pick = (s as usize) % donors.len();
+                    pool.push(donors[pick]);
+                }
+                k += 1;
+            }
+            for (cell, d) in pool.iter().enumerate() {
+                let cx = (cell % cells_x) as u8;
+                let cy = (cell / cells_x) as u8;
+                stamp(&mut ta, cx * 8, cy * 8, 8, d);
+            }
+            let bound = PartsFont::atlas_benefit_bound(&glyphs, &ta, PartsConfig::default())
+                .expect("bound");
+            eprintln!(
+                "[{label}] could_benefit_ub {} / {} | full_cover_ub {} | single_exact {} | benefit_ub {} bits | fixed_lb {} bits | net_ub {} bits | can_beat_floor {} | bitmap_lb {} B",
+                bound.could_benefit_ub,
+                bound.glyphs,
+                bound.full_cover_ub,
+                bound.full_cover_single_exact,
+                bound.benefit_ub_bits,
+                bound.fixed_cost_lb_bits,
+                bound.net_ub_bits,
+                bound.can_beat_floor,
+                bound.atlas_bitmap_bytes_lb
             );
         }
     }

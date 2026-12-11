@@ -23,6 +23,7 @@ mod formats;
 mod glyph;
 mod index;
 mod jis;
+mod ml;
 mod parts;
 mod range;
 mod train;
@@ -55,10 +56,14 @@ e-1 — misaki bitmap font representation experiment
 
 USAGE:
   e-1 [OPTIONS]
+  e-1 --ml-score <INPUT> <OUTPUT>
 
 OPTIONS:
   --font <PATH>        Atlas PNG to load (default: source-fonts misaki_mincho.png)
   --out <DIR>          Output directory for artifacts (default: target/e-1)
+  --ml-score <IN> <OUT> Score an MLA1 atlas batch (see src/ml.rs) against the real
+                       font and write MLS1 candidate sizes to OUT; skips normal
+                       atlas/font generation entirely
   --format <NAME>      Restrict to a format name; repeatable or comma-separated
   --list-formats       Print the representation registry and exit
   --verify-only        Verify encodings only; skip benchmarks
@@ -71,6 +76,7 @@ OPTIONS:
 struct Args {
     font: PathBuf,
     out: PathBuf,
+    ml_score: Option<(PathBuf, PathBuf)>,
     only: Option<Vec<String>>,
     list_formats: bool,
     verify_only: bool,
@@ -83,6 +89,7 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut args = Args {
         font: default_font_path(),
         out: default_out_dir(),
+        ml_score: None,
         only: None,
         list_formats: false,
         verify_only: false,
@@ -97,6 +104,14 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Result<Args, String> {
         match a.as_str() {
             "--font" => args.font = PathBuf::from(value("--font")?),
             "--out" => args.out = PathBuf::from(value("--out")?),
+            "--ml-score" => {
+                let input = PathBuf::from(value("--ml-score")?);
+                let output = PathBuf::from(
+                    it.next()
+                        .ok_or("--ml-score requires two arguments: INPUT OUTPUT")?,
+                );
+                args.ml_score = Some((input, output));
+            }
             "--format" => {
                 let v = value("--format")?;
                 only.extend(v.split(',').map(|s| s.trim().to_string()));
@@ -152,6 +167,14 @@ fn main() {
 }
 
 fn run(args: Args) -> Result<(), String> {
+    // ---- Batch atlas scoring: handled before any ordinary atlas/font
+    // generation, and independent of every other option.
+    if let Some((input, output)) = args.ml_score {
+        let summary = ml::run_ml_score(&input, &output)?;
+        println!("{summary}");
+        return Ok(());
+    }
+
     let registry = formats::all_formats();
 
     if args.list_formats {
@@ -487,4 +510,59 @@ fn build_queries(index: &index::UnicodeIndex) -> Vec<(char, bool)> {
         }
     }
     queries
+}
+
+#[cfg(test)]
+mod arg_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        parse_args(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn ml_score_takes_two_paths() {
+        let args = parse(&["--ml-score", "batch.mla1", "scores.mls1"]).expect("parses");
+        assert_eq!(
+            args.ml_score,
+            Some((PathBuf::from("batch.mla1"), PathBuf::from("scores.mls1")))
+        );
+        // Defaults of every other option are untouched.
+        assert_eq!(args.font, default_font_path());
+        assert_eq!(args.out, default_out_dir());
+        assert!(!args.verify_only);
+    }
+
+    #[test]
+    fn ml_score_requires_two_arguments() {
+        assert!(
+            parse(&["--ml-score", "batch.mla1"])
+                .err()
+                .expect("missing OUTPUT")
+                .contains("--ml-score requires two arguments")
+        );
+        assert!(parse(&["--ml-score"]).is_err());
+    }
+
+    #[test]
+    fn ml_score_coexists_with_options() {
+        // Options after --ml-score still parse; scoring itself ignores them.
+        let args = parse(&["--ml-score", "in", "out", "--bench-ms", "5"]).expect("parses");
+        assert_eq!(args.bench_ms, 5);
+        assert!(args.ml_score.is_some());
+    }
+
+    #[test]
+    fn existing_behavior_unchanged() {
+        assert!(parse(&[]).is_ok());
+        let args = parse(&["--verify-only", "--format", "raw,dedup"]).expect("parses");
+        assert!(args.verify_only);
+        assert_eq!(
+            args.only,
+            Some(vec!["raw".to_string(), "dedup".to_string()])
+        );
+        assert!(args.ml_score.is_none());
+        assert!(parse(&["--bogus"]).is_err());
+        assert!(parse(&["--bench-rounds", "0"]).is_err());
+    }
 }
